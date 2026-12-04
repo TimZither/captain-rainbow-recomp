@@ -578,6 +578,107 @@ void test_nand_safe_write_and_traversal() {
     fs::remove_all(tmp_root, ec);
 }
 
+void test_gx_disp_rect_swap_and_invalidation() {
+    cr::Memory mem;
+    cr::gx::GxFifoProcessor gx(mem);
+    cr::gx::FramePacket captured;
+    gx.set_frame_callback([&](const cr::gx::FramePacket& fp, const cr::gx::GxFifoProcessor&) {
+        captured = fp;
+    });
+
+    auto push_bp = [&](uint8_t reg, uint32_t val) {
+        const uint8_t pkt[5] = {
+            0x61u, reg,
+            static_cast<uint8_t>((val >> 16u) & 0xFFu),
+            static_cast<uint8_t>((val >> 8u) & 0xFFu),
+            static_cast<uint8_t>(val & 0xFFu),
+        };
+        gx.write_wgpipe(pkt, sizeof(pkt));
+    };
+    auto push_cp = [&](uint8_t reg, uint32_t val) {
+        const uint8_t pkt[6] = {
+            0x08u, reg,
+            static_cast<uint8_t>((val >> 24u) & 0xFFu),
+            static_cast<uint8_t>((val >> 16u) & 0xFFu),
+            static_cast<uint8_t>((val >> 8u) & 0xFFu),
+            static_cast<uint8_t>(val & 0xFFu),
+        };
+        gx.write_wgpipe(pkt, sizeof(pkt));
+    };
+
+    // Write a 4x4 RGB565 texture at 0x80240000 (32 bytes = all black initially)
+    const uint32_t tex_va = 0x80240000u;
+    mem.zero_bytes(tex_va, 32u);
+
+    // Configure VCD (direct 2D F32 pos) + VAT0 + 1 TEV stage using swap table 1
+    push_cp(0x50u, 1u << 9u);
+    push_cp(0x70u, 4u << 1u);
+    push_bp(0x00u, 0x000000u); // 1 TEV stage
+    push_bp(0x88u, (3u) | (3u << 10u) | (4u << 20u)); // 4x4 RGB565 in slot 0
+    push_bp(0x94u, (tex_va & 0x1FFFFFFFu) >> 5u);
+    push_bp(0x28u, 1u << 6u); // stage 0: tex_enable=1, tex_map=0
+    push_bp(0xF8u, 0x0Bu);    // swap table 1 RG: R=3(A), G=2(B)
+    push_bp(0xF9u, 0x01u);    // swap table 1 BA: B=1(G), A=0(R)
+    push_bp(0xC1u, 0x08F2F4u); // stage 0 alpha_env with tex_swap=1
+
+    auto emit_tri = [&]() {
+        uint8_t draw[3 + 3 * 8] = {0x90u, 0x00u, 0x03u};
+        const float pts[6] = {-0.5f, -0.5f, 0.5f, -0.5f, 0.0f, 0.5f};
+        for (int i = 0; i < 6; ++i) {
+            const uint32_t bits = std::bit_cast<uint32_t>(pts[i]);
+            draw[3 + i * 4 + 0] = static_cast<uint8_t>((bits >> 24u) & 0xFFu);
+            draw[3 + i * 4 + 1] = static_cast<uint8_t>((bits >> 16u) & 0xFFu);
+            draw[3 + i * 4 + 2] = static_cast<uint8_t>((bits >> 8u) & 0xFFu);
+            draw[3 + i * 4 + 3] = static_cast<uint8_t>(bits & 0xFFu);
+        }
+        gx.write_wgpipe(draw, sizeof(draw));
+    };
+
+    emit_tri();
+    // Depth copy (Z16 -> copy_fmt = 0xB)
+    push_bp(0x49u, 0u);
+    push_bp(0x4Au, (639u) | (455u << 10u));
+    push_bp(0x4Bu, (0x00250000u) >> 5u);
+    push_bp(0x52u, 0x01003Bu);
+
+    // GXCopyDisp with active 640x456 EFB rect
+    push_bp(0x49u, 0u);
+    push_bp(0x4Au, (639u) | (455u << 10u));
+    push_bp(0x52u, 0x004803u);
+
+    CHECK(captured.disp_src_x == 0u && captured.disp_src_y == 0u);
+    CHECK(captured.disp_src_w == 640u && captured.disp_src_h == 456u);
+    CHECK(captured.efb_copies.size() == 1u);
+    if (!captured.efb_copies.empty()) {
+        CHECK(captured.efb_copies[0].copy_fmt == 0xBu);
+        CHECK(captured.efb_copies[0].is_depth_copy == true);
+    }
+    CHECK(captured.draws.size() == 1u);
+    if (!captured.draws.empty()) {
+        const auto& dc = captured.draws[0];
+        CHECK(dc.swap_tables[0] == 0xE4u);
+        CHECK(dc.swap_tables[1] == 0x1Bu);
+        CHECK(dc.tev_stages[0].tex_swap == 1u);
+        const uint32_t hash1 = dc.tex_data_hash[0];
+        const auto* t1 = gx.get_or_decode_texture(dc.tex_keys[0], hash1);
+        CHECK(t1 != nullptr && t1->rgba8[0] == 0u);
+
+        // Mutate texture RAM to solid white RGB565 + emit BP 0x66 -> must re-hash and decode white in-place!
+        for (uint32_t o = 0; o < 32u; ++o) mem.write8(tex_va + o, 0xFFu);
+        push_bp(0x66u, 0x001000u);
+        CHECK(gx.tex_inval_count() == 1u);
+        emit_tri();
+        push_bp(0x52u, 0x004803u);
+        CHECK(captured.draws.size() == 1u);
+        if (!captured.draws.empty()) {
+            const uint32_t hash2 = captured.draws[0].tex_data_hash[0];
+            CHECK(hash2 != hash1);
+            const auto* t2 = gx.get_or_decode_texture(captured.draws[0].tex_keys[0], hash2);
+            CHECK(t2 != nullptr && t2->rgba8[0] == 255u && t2->rgba8[1] == 255u && t2->rgba8[2] == 255u);
+        }
+    }
+}
+
 } // namespace
 
 int main() {
@@ -591,6 +692,7 @@ int main() {
     test_gx_fog_and_efb_copy();
     test_audio_adpcm_and_loop();
     test_nand_safe_write_and_traversal();
+    test_gx_disp_rect_swap_and_invalidation();
 
     if (g_failures == 0) {
         std::printf("All PPC runtime & lifter tests PASSED!\n");

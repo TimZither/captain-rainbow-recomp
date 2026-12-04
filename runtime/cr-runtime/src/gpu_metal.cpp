@@ -29,12 +29,14 @@ namespace cr {
 
 namespace {
 
-// Matches DrawVertex memory layout (64 bytes, 16-byte aligned):
-//   float4 pos (x,y,z,w)   @ offset 0
-//   float4 col (r,g,b,a)   @ offset 16
-//   float4 uv_u (u0..u3)   @ offset 32
-//   float4 uv_v (v0..v3)   @ offset 48
-static_assert(sizeof(gx::DrawVertex) == 64u, "DrawVertex layout mismatch with GPU vertex shader");
+// Matches DrawVertex memory layout (96 bytes, 16-byte aligned):
+//   float4 pos   (x,y,z,w) @ offset 0
+//   float4 col   (r,g,b,a) @ offset 16
+//   float4 uv_u0 (u0..u3)  @ offset 32
+//   float4 uv_u1 (u4..u7)  @ offset 48
+//   float4 uv_v0 (v0..v3)  @ offset 64
+//   float4 uv_v1 (v4..v7)  @ offset 80
+static_assert(sizeof(gx::DrawVertex) == 96u, "DrawVertex layout mismatch with GPU vertex shader");
 
 struct alignas(16) GpuTevStageUbo {
     uint32_t a[4]; // color_env, alpha_env, tex_map, tex_coord
@@ -42,14 +44,15 @@ struct alignas(16) GpuTevStageUbo {
 };
 
 struct alignas(16) GpuTevUniforms {
-    uint32_t header[4]; // num_stages, alpha_cmp, tex_bound_mask, fog_mode
-    float fog_params[4]; // fog_a, fog_b_mag, fog_b_scale, fog_c
-    float fog_color[4];  // r, g, b, 0
+    uint32_t header[4];      // num_stages, alpha_cmp, tex_bound_mask, fog_mode
+    uint32_t swap_tables[4]; // packed 8-bit swap tables [0..3]
+    float fog_params[4];     // fog_a, fog_b_mag, fog_b_scale, fog_c
+    float fog_color[4];      // r, g, b, 0
     float tev_reg[4][4];
     float konst_reg[4][4];
     GpuTevStageUbo stages[16];
 };
-static_assert(sizeof(GpuTevUniforms) == 688u, "GpuTevUniforms std140/cbuffer/MSL layout mismatch");
+static_assert(sizeof(GpuTevUniforms) == 704u, "GpuTevUniforms std140/cbuffer/MSL layout mismatch");
 
 #if defined(__APPLE__)
 // Metal Shading Language (MSL) Vertex + Full 16-stage Wii GX TEV + Fog Fragment Ubershader
@@ -58,17 +61,21 @@ static const char kGxMetalShaderSource[] = R"MSL(
 using namespace metal;
 
 struct VertexIn {
-    float4 pos  [[attribute(0)]];
-    float4 col  [[attribute(1)]];
-    float4 uv_u [[attribute(2)]];
-    float4 uv_v [[attribute(3)]];
+    float4 pos   [[attribute(0)]];
+    float4 col   [[attribute(1)]];
+    float4 uv_u0 [[attribute(2)]];
+    float4 uv_u1 [[attribute(3)]];
+    float4 uv_v0 [[attribute(4)]];
+    float4 uv_v1 [[attribute(5)]];
 };
 
 struct VertexOut {
-    float4 pos  [[position]];
+    float4 pos   [[position]];
     float4 col;
-    float4 uv_u;
-    float4 uv_v;
+    float4 uv_u0;
+    float4 uv_u1;
+    float4 uv_v0;
+    float4 uv_v1;
 };
 
 vertex VertexOut vs_main(VertexIn in [[stage_in]]) {
@@ -76,8 +83,10 @@ vertex VertexOut vs_main(VertexIn in [[stage_in]]) {
     // Map Wii GX NDC Z [-1 near .. 0 far] -> Metal NDC Z [0 near .. 1 far] via (w + z) / w
     out.pos = float4(in.pos.x, in.pos.y, in.pos.w + in.pos.z, in.pos.w);
     out.col = in.col;
-    out.uv_u = in.uv_u;
-    out.uv_v = in.uv_v;
+    out.uv_u0 = in.uv_u0;
+    out.uv_u1 = in.uv_u1;
+    out.uv_v0 = in.uv_v0;
+    out.uv_v1 = in.uv_v1;
     return out;
 }
 
@@ -87,13 +96,25 @@ struct TevStage {
 };
 
 struct TevUniforms {
-    uint4 header;     // x=num_stages, y=alpha_cmp, z=tex_bound_mask, w=fog_mode
+    uint4 header;      // x=num_stages, y=alpha_cmp, z=tex_bound_mask, w=fog_mode
+    uint4 swap_tables; // packed 8-bit swap tables [0..3]
     float4 fog_params; // x=fog_a, y=fog_b_mag, z=fog_b_scale, w=fog_c
     float4 fog_color;
     float4 tev_reg[4];
     float4 konst_reg[4];
     TevStage stages[16];
 };
+
+inline float2 get_uv(uint tc, VertexOut in) {
+    uint i = tc & 7u;
+    return (i < 4u) ? float2(in.uv_u0[i], in.uv_v0[i]) : float2(in.uv_u1[i - 4u], in.uv_v1[i - 4u]);
+}
+
+inline float4 apply_swap(float4 c, uint tbl_idx, uint4 swap_tables) {
+    uint sw = swap_tables[tbl_idx & 3u];
+    if (sw == 0xE4u) return c;
+    return float4(c[sw & 3u], c[(sw >> 2u) & 3u], c[(sw >> 4u) & 3u], c[(sw >> 6u) & 3u]);
+}
 
 inline float3 get_konst_color(uint sel, constant float4 k[4]) {
     if (sel <= 7u) {
@@ -210,28 +231,27 @@ fragment float4 fs_main(VertexOut in [[stage_in]],
     TevStage s0 = u.stages[0];
 
     // Fast path 1: 1-stage modulate (TEX0 * RASC)
-    if (stages == 1u && s0.a.x == 0x08F8AFu && s0.a.y == 0x08F2F0u &&
+    if (stages == 1u && s0.a.x == 0x08F8AFu && s0.a.y == 0x08F2F0u && u.swap_tables.x == 0xE4u &&
         s0.b.y != 7u && (s0.b.x == 0u || s0.a.z == 0u)) {
-        uint tc = (s0.a.w < 4u) ? s0.a.w : 0u;
         float4 texc = (s0.b.x != 0u && ((tex_bound_mask & 1u) != 0u))
-                          ? tex0.sample(samp0, float2(in.uv_u[tc], in.uv_v[tc]))
+                          ? tex0.sample(samp0, get_uv(s0.a.w, in))
                           : float4(1.0f);
         out_col = clamp(texc * in.col, 0.0f, 1.0f);
     }
     // Fast path 2: 2-stage NW4R::g3d (s0=TEX0*RASC, s1=KONST + CPREV*C1)
-    else if (stages == 2u && s0.a.x == 0x08F8AFu && s0.a.y == 0x08F2F0u &&
+    else if (stages == 2u && s0.a.x == 0x08F8AFu && s0.a.y == 0x08F2F0u && u.swap_tables.x == 0xE4u &&
              s0.b.y != 7u && (s0.b.x == 0u || s0.a.z == 0u) &&
              u.stages[1].b.x == 0u && u.stages[1].a.x == 0x08F40Eu && u.stages[1].a.y == 0x08FF80u) {
-        uint tc = (s0.a.w < 4u) ? s0.a.w : 0u;
         float4 texc = (s0.b.x != 0u && ((tex_bound_mask & 1u) != 0u))
-                          ? tex0.sample(samp0, float2(in.uv_u[tc], in.uv_v[tc]))
+                          ? tex0.sample(samp0, get_uv(s0.a.w, in))
                           : float4(1.0f);
         float4 p = clamp(texc * in.col, 0.0f, 1.0f);
         float3 kc = get_konst_color(u.stages[1].b.z, u.konst_reg);
         out_col = float4(clamp(kc + p.rgb * u.tev_reg[2].rgb, 0.0f, 1.0f), p.a);
     }
     // Fast path 3: 1-stage pass color (RASC)
-    else if (stages == 1u && s0.b.x == 0u && s0.a.x == 0x08FFFAu && s0.a.y == 0x08FFD0u && s0.b.y != 7u) {
+    else if (stages == 1u && s0.b.x == 0u && s0.a.x == 0x08FFFAu && s0.a.y == 0x08FFD0u &&
+             u.swap_tables.x == 0xE4u && s0.b.y != 7u) {
         out_col = clamp(in.col, 0.0f, 1.0f);
     }
     // General full 16-stage Wii GX TEV evaluator
@@ -247,15 +267,16 @@ fragment float4 fs_main(VertexOut in [[stage_in]],
 
         for (uint s = 0u; s < stages; ++s) {
             TevStage stg = u.stages[s];
+            uint ae = stg.a.y;
             float4 texc = float4(1.0f);
             if (stg.b.x != 0u && ((tex_bound_mask & (1u << stg.a.z)) != 0u)) {
-                uint tc = (stg.a.w < 4u) ? stg.a.w : 0u;
-                float2 uv = float2(in.uv_u[tc], in.uv_v[tc]);
-                texc = sample_slot(stg.a.z, uv,
-                                   tex0, samp0, tex1, samp1, tex2, samp2, tex3, samp3,
-                                   tex4, samp4, tex5, samp5, tex6, samp6, tex7, samp7);
+                float2 uv = get_uv(stg.a.w, in);
+                texc = apply_swap(sample_slot(stg.a.z, uv,
+                                              tex0, samp0, tex1, samp1, tex2, samp2, tex3, samp3,
+                                              tex4, samp4, tex5, samp5, tex6, samp6, tex7, samp7),
+                                  (ae >> 2u) & 3u, u.swap_tables);
             }
-            float4 rasc = (stg.b.y == 7u) ? float4(0.0f) : in.col;
+            float4 rasc = (stg.b.y == 7u) ? float4(0.0f) : apply_swap(in.col, ae & 3u, u.swap_tables);
             float3 kc = get_konst_color(stg.b.z, u.konst_reg);
             float ka = get_konst_alpha(stg.b.w, u.konst_reg);
 
@@ -290,7 +311,6 @@ fragment float4 fs_main(VertexOut in [[stage_in]],
             }
             if (cclamp) out_rgb = clamp(out_rgb, 0.0f, 1.0f);
 
-            uint ae = stg.a.y;
             float aa = get_tev_alpha_in((ae >> 13u) & 7u, reg, texc, rasc, ka);
             float ab = get_tev_alpha_in((ae >> 10u) & 7u, reg, texc, rasc, ka);
             float ac = get_tev_alpha_in((ae >> 7u)  & 7u, reg, texc, rasc, ka);
@@ -384,25 +404,31 @@ fragment float4 fs_main(VertexOut in [[stage_in]],
 // HLSL SM 5.1 Vertex + Full 16-stage Wii GX TEV + Fog Pixel Shader for Windows D3D12 (compiled via d3dcompiler_47.dll)
 static const char kGxHlslShaderSource[] = R"HLSL(
 struct VertexIn {
-    float4 pos  : TEXCOORD0;
-    float4 col  : TEXCOORD1;
-    float4 uv_u : TEXCOORD2;
-    float4 uv_v : TEXCOORD3;
+    float4 pos   : TEXCOORD0;
+    float4 col   : TEXCOORD1;
+    float4 uv_u0 : TEXCOORD2;
+    float4 uv_u1 : TEXCOORD3;
+    float4 uv_v0 : TEXCOORD4;
+    float4 uv_v1 : TEXCOORD5;
 };
 
 struct VertexOut {
-    float4 pos  : SV_Position;
-    float4 col  : TEXCOORD0;
-    float4 uv_u : TEXCOORD1;
-    float4 uv_v : TEXCOORD2;
+    float4 pos   : SV_Position;
+    float4 col   : TEXCOORD0;
+    float4 uv_u0 : TEXCOORD1;
+    float4 uv_u1 : TEXCOORD2;
+    float4 uv_v0 : TEXCOORD3;
+    float4 uv_v1 : TEXCOORD4;
 };
 
 VertexOut vs_main(VertexIn input) {
     VertexOut output;
     output.pos = float4(input.pos.x, input.pos.y, input.pos.w + input.pos.z, input.pos.w);
     output.col = input.col;
-    output.uv_u = input.uv_u;
-    output.uv_v = input.uv_v;
+    output.uv_u0 = input.uv_u0;
+    output.uv_u1 = input.uv_u1;
+    output.uv_v0 = input.uv_v0;
+    output.uv_v1 = input.uv_v1;
     return output;
 }
 
@@ -421,7 +447,8 @@ struct TevStage {
 };
 
 cbuffer TevUniforms : register(b0, space3) {
-    uint4 u_header;     // x=num_stages, y=alpha_cmp, z=tex_bound_mask, w=fog_mode
+    uint4 u_header;      // x=num_stages, y=alpha_cmp, z=tex_bound_mask, w=fog_mode
+    uint4 u_swap_tables; // packed 8-bit swap tables [0..3]
     float4 u_fog_params;
     float4 u_fog_color;
     float4 u_tev_reg[4];
@@ -434,6 +461,30 @@ float get_vec_comp(float4 v, uint idx) {
     if (idx == 1u) return v.y;
     if (idx == 2u) return v.z;
     return v.w;
+}
+
+uint get_uvec_comp(uint4 v, uint idx) {
+    if (idx == 0u) return v.x;
+    if (idx == 1u) return v.y;
+    if (idx == 2u) return v.z;
+    return v.w;
+}
+
+float2 get_uv(uint tc, VertexOut input) {
+    uint i = tc & 7u;
+    if (i < 4u) return float2(get_vec_comp(input.uv_u0, i), get_vec_comp(input.uv_v0, i));
+    return float2(get_vec_comp(input.uv_u1, i - 4u), get_vec_comp(input.uv_v1, i - 4u));
+}
+
+float4 apply_swap(float4 c, uint tbl_idx) {
+    uint sw = get_uvec_comp(u_swap_tables, tbl_idx & 3u);
+    if (sw == 0xE4u) return c;
+    return float4(
+        get_vec_comp(c, sw & 3u),
+        get_vec_comp(c, (sw >> 2u) & 3u),
+        get_vec_comp(c, (sw >> 4u) & 3u),
+        get_vec_comp(c, (sw >> 6u) & 3u)
+    );
 }
 
 float3 get_konst_color(uint sel) {
@@ -531,22 +582,21 @@ float4 fs_main(VertexOut input) : SV_Target0 {
     float4 out_col;
     TevStage s0 = u_stages[0];
 
-    if (stages == 1u && s0.a.x == 0x08F8AFu && s0.a.y == 0x08F2F0u &&
+    if (stages == 1u && s0.a.x == 0x08F8AFu && s0.a.y == 0x08F2F0u && u_swap_tables.x == 0xE4u &&
         s0.b.y != 7u && (s0.b.x == 0u || s0.a.z == 0u)) {
-        uint tc = (s0.a.w < 4u) ? s0.a.w : 0u;
-        float2 uv = float2(get_vec_comp(input.uv_u, tc), get_vec_comp(input.uv_v, tc));
+        float2 uv = get_uv(s0.a.w, input);
         float4 texc = (s0.b.x != 0u && ((tex_bound_mask & 1u) != 0u)) ? tex0.Sample(samp0, uv) : float4(1, 1, 1, 1);
         out_col = saturate(texc * input.col);
-    } else if (stages == 2u && s0.a.x == 0x08F8AFu && s0.a.y == 0x08F2F0u &&
+    } else if (stages == 2u && s0.a.x == 0x08F8AFu && s0.a.y == 0x08F2F0u && u_swap_tables.x == 0xE4u &&
                s0.b.y != 7u && (s0.b.x == 0u || s0.a.z == 0u) &&
                u_stages[1].b.x == 0u && u_stages[1].a.x == 0x08F40Eu && u_stages[1].a.y == 0x08FF80u) {
-        uint tc = (s0.a.w < 4u) ? s0.a.w : 0u;
-        float2 uv = float2(get_vec_comp(input.uv_u, tc), get_vec_comp(input.uv_v, tc));
+        float2 uv = get_uv(s0.a.w, input);
         float4 texc = (s0.b.x != 0u && ((tex_bound_mask & 1u) != 0u)) ? tex0.Sample(samp0, uv) : float4(1, 1, 1, 1);
         float4 p = saturate(texc * input.col);
         float3 kc = get_konst_color(u_stages[1].b.z);
         out_col = float4(saturate(kc + p.rgb * u_tev_reg[2].rgb), p.a);
-    } else if (stages == 1u && s0.b.x == 0u && s0.a.x == 0x08FFFAu && s0.a.y == 0x08FFD0u && s0.b.y != 7u) {
+    } else if (stages == 1u && s0.b.x == 0u && s0.a.x == 0x08FFFAu && s0.a.y == 0x08FFD0u &&
+               u_swap_tables.x == 0xE4u && s0.b.y != 7u) {
         out_col = saturate(input.col);
     } else {
         float4 r0 = u_tev_reg[0];
@@ -559,13 +609,13 @@ float4 fs_main(VertexOut input) : SV_Target0 {
 
         for (uint s = 0u; s < stages; ++s) {
             TevStage stg = u_stages[s];
+            uint ae = stg.a.y;
             float4 texc = float4(1, 1, 1, 1);
             if (stg.b.x != 0u && ((tex_bound_mask & (1u << stg.a.z)) != 0u)) {
-                uint tc = (stg.a.w < 4u) ? stg.a.w : 0u;
-                float2 uv = float2(get_vec_comp(input.uv_u, tc), get_vec_comp(input.uv_v, tc));
-                texc = sample_slot(stg.a.z, uv);
+                float2 uv = get_uv(stg.a.w, input);
+                texc = apply_swap(sample_slot(stg.a.z, uv), (ae >> 2u) & 3u);
             }
-            float4 rasc = (stg.b.y == 7u) ? float4(0, 0, 0, 0) : input.col;
+            float4 rasc = (stg.b.y == 7u) ? float4(0, 0, 0, 0) : apply_swap(input.col, ae & 3u);
             float3 kc = get_konst_color(stg.b.z);
             float ka = get_konst_alpha(stg.b.w);
 
@@ -600,7 +650,6 @@ float4 fs_main(VertexOut input) : SV_Target0 {
             }
             if (cclamp) out_rgb = saturate(out_rgb);
 
-            uint ae = stg.a.y;
             float aa = get_tev_alpha_in((ae >> 13u) & 7u, r0, r1, r2, r3, texc, rasc, ka);
             float ab = get_tev_alpha_in((ae >> 10u) & 7u, r0, r1, r2, r3, texc, rasc, ka);
             float ac = get_tev_alpha_in((ae >> 7u)  & 7u, r0, r1, r2, r3, texc, rasc, ka);
@@ -819,6 +868,8 @@ public:
         fb_w_ = fb_w;
         fb_h_ = fb_h;
         scale_ = scale;
+        efb_w_ = std::max<uint32_t>(fb_w_, 640u * scale_);
+        efb_h_ = std::max<uint32_t>(fb_h_, 528u * scale_);
         widescreen_ = widescreen;
 
         SDL_GPUShaderFormat supported = 0;
@@ -862,13 +913,13 @@ public:
             return false;
         }
 
-        // Create offscreen HD color & depth render targets
+        // Create offscreen HD color & depth render targets (full 640x528 Wii EFB * scale so 512x512 copies never clip)
         SDL_GPUTextureCreateInfo col_ci{};
         col_ci.type = SDL_GPU_TEXTURETYPE_2D;
         col_ci.format = SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM;
         col_ci.usage = SDL_GPU_TEXTUREUSAGE_COLOR_TARGET | SDL_GPU_TEXTUREUSAGE_SAMPLER;
-        col_ci.width = fb_w_;
-        col_ci.height = fb_h_;
+        col_ci.width = efb_w_;
+        col_ci.height = efb_h_;
         col_ci.layer_count_or_depth = 1;
         col_ci.num_levels = 1;
         col_ci.sample_count = SDL_GPU_SAMPLECOUNT_1;
@@ -878,8 +929,8 @@ public:
         dep_ci.type = SDL_GPU_TEXTURETYPE_2D;
         dep_ci.format = SDL_GPU_TEXTUREFORMAT_D32_FLOAT;
         dep_ci.usage = SDL_GPU_TEXTUREUSAGE_DEPTH_STENCIL_TARGET;
-        dep_ci.width = fb_w_;
-        dep_ci.height = fb_h_;
+        dep_ci.width = efb_w_;
+        dep_ci.height = efb_h_;
         dep_ci.layer_count_or_depth = 1;
         dep_ci.num_levels = 1;
         dep_ci.sample_count = SDL_GPU_SAMPLECOUNT_1;
@@ -944,8 +995,8 @@ public:
             if (p) SDL_ReleaseGPUGraphicsPipeline(device_, p);
         }
         pipelines_.clear();
-        for (auto& [k, t] : tex_cache_) {
-            if (t) SDL_ReleaseGPUTexture(device_, t);
+        for (auto& [k, entry] : tex_cache_) {
+            if (entry.tex) SDL_ReleaseGPUTexture(device_, entry.tex);
         }
         tex_cache_.clear();
         for (auto& [va, entry] : efb_texs_) {
@@ -965,6 +1016,7 @@ public:
         if (vtx_xfer_) { SDL_ReleaseGPUTransferBuffer(device_, vtx_xfer_); vtx_xfer_ = nullptr; }
         if (tex_xfer_) { SDL_ReleaseGPUTransferBuffer(device_, tex_xfer_); tex_xfer_ = nullptr; }
         if (readback_xfer_) { SDL_ReleaseGPUTransferBuffer(device_, readback_xfer_); readback_xfer_ = nullptr; }
+        if (readback_rt_) { SDL_ReleaseGPUTexture(device_, readback_rt_); readback_rt_ = nullptr; }
         if (color_rt_) { SDL_ReleaseGPUTexture(device_, color_rt_); color_rt_ = nullptr; }
         if (depth_rt_) { SDL_ReleaseGPUTexture(device_, depth_rt_); depth_rt_ = nullptr; }
         if (vs_) { SDL_ReleaseGPUShader(device_, vs_); vs_ = nullptr; }
@@ -1001,7 +1053,7 @@ public:
         }
 
         record_render_passes(cmd, frame, vtx_bytes);
-        present_or_readback(cmd, readback_rgba);
+        present_or_readback(cmd, frame, readback_rgba);
         return true;
     }
 
@@ -1119,8 +1171,8 @@ private:
         // Evict GPU texture cache BEFORE populating this frame's bindings so the frame still renders cleanly
         if (tex_cache_.size() > 4096u) {
             SDL_WaitForGPUIdle(device_);
-            for (auto& [k, t] : tex_cache_) {
-                if (t) SDL_ReleaseGPUTexture(device_, t);
+            for (auto& [k, entry] : tex_cache_) {
+                if (entry.tex) SDL_ReleaseGPUTexture(device_, entry.tex);
             }
             tex_cache_.clear();
         }
@@ -1140,6 +1192,7 @@ private:
             for (int t = 0; t < 8; ++t) {
                 if (!dc.tex_bound[t]) continue;
                 const auto& key = dc.tex_keys[t];
+                const uint32_t dhash = dc.tex_data_hash[t];
                 // Prefer live GPU EFB copy target when address and dimensions match
                 if (auto eit = efb_texs_.find(key.addr);
                     eit != efb_texs_.end() && eit->second.tex &&
@@ -1149,8 +1202,15 @@ private:
                 }
                 auto it = tex_cache_.find(key);
                 if (it != tex_cache_.end()) {
-                    draw_gpu_texs_[di][t] = it->second;
-                } else if (const auto* cpu_tex = gx.get_or_decode_texture(key)) {
+                    draw_gpu_texs_[di][t] = it->second.tex;
+                    if (it->second.data_hash != dhash) {
+                        if (const auto* cpu_tex = gx.get_or_decode_texture(key, dhash)) {
+                            it->second.data_hash = dhash;
+                            uploads_.push_back({it->second.tex, cpu_tex});
+                            total_tex_bytes += cpu_tex->rgba8.size();
+                        }
+                    }
+                } else if (const auto* cpu_tex = gx.get_or_decode_texture(key, dhash)) {
                     SDL_GPUTextureCreateInfo tci{};
                     tci.type = SDL_GPU_TEXTURETYPE_2D;
                     tci.format = SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM;
@@ -1161,7 +1221,7 @@ private:
                     tci.num_levels = 1;
                     tci.sample_count = SDL_GPU_SAMPLECOUNT_1;
                     if (SDL_GPUTexture* gt = SDL_CreateGPUTexture(device_, &tci)) {
-                        tex_cache_.emplace(key, gt);
+                        tex_cache_.emplace(key, CachedGpuTex{gt, dhash});
                         draw_gpu_texs_[di][t] = gt;
                         uploads_.push_back({gt, cpu_tex});
                         total_tex_bytes += cpu_tex->rgba8.size();
@@ -1271,10 +1331,10 @@ private:
                 if (dc.vp_w <= 0.0f || dc.vp_h <= 0.0f) continue;
 
                 SDL_Rect sc_rect{};
-                sc_rect.x = std::clamp(static_cast<int>(dc.scissor_x * scale_), 0, static_cast<int>(fb_w_));
-                sc_rect.y = std::clamp(static_cast<int>(dc.scissor_y * scale_), 0, static_cast<int>(fb_h_));
-                const int sx1 = std::clamp(static_cast<int>((dc.scissor_x + dc.scissor_w) * scale_), 0, static_cast<int>(fb_w_));
-                const int sy1 = std::clamp(static_cast<int>((dc.scissor_y + dc.scissor_h) * scale_), 0, static_cast<int>(fb_h_));
+                sc_rect.x = std::clamp(static_cast<int>(dc.scissor_x * scale_), 0, static_cast<int>(efb_w_));
+                sc_rect.y = std::clamp(static_cast<int>(dc.scissor_y * scale_), 0, static_cast<int>(efb_h_));
+                const int sx1 = std::clamp(static_cast<int>((dc.scissor_x + dc.scissor_w) * scale_), 0, static_cast<int>(efb_w_));
+                const int sy1 = std::clamp(static_cast<int>((dc.scissor_y + dc.scissor_h) * scale_), 0, static_cast<int>(efb_h_));
                 sc_rect.w = std::max(0, sx1 - sc_rect.x);
                 sc_rect.h = std::max(0, sy1 - sc_rect.y);
                 if (sc_rect.w == 0 || sc_rect.h == 0) continue;
@@ -1319,12 +1379,15 @@ private:
                 }
                 SDL_BindGPUFragmentSamplers(rp, 0, binds, 8);
 
-                // Push full TEV + Fog uniform buffer
+                // Push full TEV + Swap Table + Fog uniform buffer
                 GpuTevUniforms ubo{};
                 ubo.header[0] = dc.num_tev_stages;
                 ubo.header[1] = dc.alpha_cmp;
                 ubo.header[2] = bound_mask;
                 ubo.header[3] = static_cast<uint32_t>(dc.fog_type & 7u) | (dc.fog_ortho ? 8u : 0u);
+                for (int st = 0; st < 4; ++st) {
+                    ubo.swap_tables[st] = dc.swap_tables[st];
+                }
                 ubo.fog_params[0] = dc.fog_a;
                 ubo.fog_params[1] = dc.fog_b_mag;
                 ubo.fog_params[2] = dc.fog_b_scale;
@@ -1368,22 +1431,34 @@ private:
             draw_cursor = seg_end;
 
             if (auto it = efb_texs_.find(op.dst_va); it != efb_texs_.end() && it->second.tex) {
-                const Uint32 sx = std::min<Uint32>(op.src_x * scale_, fb_w_ - 1u);
-                const Uint32 sy = std::min<Uint32>(op.src_y * scale_, fb_h_ - 1u);
-                const Uint32 sw = std::min<Uint32>(std::max<Uint32>(1u, op.src_w * scale_), fb_w_ - sx);
-                const Uint32 sh = std::min<Uint32>(std::max<Uint32>(1u, op.src_h * scale_), fb_h_ - sy);
-                SDL_GPUBlitInfo blit{};
-                blit.source.texture = color_rt_;
-                blit.source.x = sx;
-                blit.source.y = sy;
-                blit.source.w = sw;
-                blit.source.h = sh;
-                blit.destination.texture = it->second.tex;
-                blit.destination.w = it->second.w;
-                blit.destination.h = it->second.h;
-                blit.load_op = SDL_GPU_LOADOP_DONT_CARE;
-                blit.filter = SDL_GPU_FILTER_LINEAR;
-                SDL_BlitGPUTexture(cmd, &blit);
+                if (op.is_depth_copy) {
+                    // Do not pollute Z-buffer copy targets (e.g., Z16 DoF depth pass) with RGB color_rt_
+                    SDL_GPUColorTargetInfo clr{};
+                    clr.texture = it->second.tex;
+                    clr.clear_color = {0.0f, 0.0f, 0.0f, 0.0f};
+                    clr.load_op = SDL_GPU_LOADOP_CLEAR;
+                    clr.store_op = SDL_GPU_STOREOP_STORE;
+                    if (SDL_GPURenderPass* crp = SDL_BeginGPURenderPass(cmd, &clr, 1, nullptr)) {
+                        SDL_EndGPURenderPass(crp);
+                    }
+                } else {
+                    const Uint32 sx = std::min<Uint32>(op.src_x * scale_, efb_w_ - 1u);
+                    const Uint32 sy = std::min<Uint32>(op.src_y * scale_, efb_h_ - 1u);
+                    const Uint32 sw = std::min<Uint32>(std::max<Uint32>(1u, op.src_w * scale_), efb_w_ - sx);
+                    const Uint32 sh = std::min<Uint32>(std::max<Uint32>(1u, op.src_h * scale_), efb_h_ - sy);
+                    SDL_GPUBlitInfo blit{};
+                    blit.source.texture = color_rt_;
+                    blit.source.x = sx;
+                    blit.source.y = sy;
+                    blit.source.w = sw;
+                    blit.source.h = sh;
+                    blit.destination.texture = it->second.tex;
+                    blit.destination.w = it->second.w;
+                    blit.destination.h = it->second.h;
+                    blit.load_op = SDL_GPU_LOADOP_DONT_CARE;
+                    blit.filter = SDL_GPU_FILTER_LINEAR;
+                    SDL_BlitGPUTexture(cmd, &blit);
+                }
             }
 
             need_clear = op.clear_after;
@@ -1398,7 +1473,14 @@ private:
         }
     }
 
-    void present_or_readback(SDL_GPUCommandBuffer* cmd, std::vector<uint8_t>* readback_rgba) {
+    void present_or_readback(SDL_GPUCommandBuffer* cmd,
+                             const gx::FramePacket& frame,
+                             std::vector<uint8_t>* readback_rgba) {
+        const Uint32 src_x = std::min<Uint32>(frame.disp_src_x * scale_, efb_w_ - 1u);
+        const Uint32 src_y = std::min<Uint32>(frame.disp_src_y * scale_, efb_h_ - 1u);
+        const Uint32 src_w = std::min<Uint32>(std::max<Uint32>(1u, frame.disp_src_w * scale_), efb_w_ - src_x);
+        const Uint32 src_h = std::min<Uint32>(std::max<Uint32>(1u, frame.disp_src_h * scale_), efb_h_ - src_y);
+
         if (window_) {
             SDL_GPUTexture* swap_tex = nullptr;
             Uint32 swap_w = 0, swap_h = 0;
@@ -1410,8 +1492,10 @@ private:
 
                 SDL_GPUBlitInfo blit{};
                 blit.source.texture = color_rt_;
-                blit.source.w = fb_w_;
-                blit.source.h = fb_h_;
+                blit.source.x = src_x;
+                blit.source.y = src_y;
+                blit.source.w = src_w;
+                blit.source.h = src_h;
                 blit.destination.texture = swap_tex;
                 blit.destination.x = dx;
                 blit.destination.y = dy;
@@ -1426,16 +1510,42 @@ private:
 
         if (readback_rgba) {
             const size_t fb_bytes = static_cast<size_t>(fb_w_) * fb_h_ * 4u;
+            if (!readback_rt_) {
+                SDL_GPUTextureCreateInfo rb_tci{};
+                rb_tci.type = SDL_GPU_TEXTURETYPE_2D;
+                rb_tci.format = SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM;
+                rb_tci.usage = SDL_GPU_TEXTUREUSAGE_COLOR_TARGET | SDL_GPU_TEXTUREUSAGE_SAMPLER;
+                rb_tci.width = fb_w_;
+                rb_tci.height = fb_h_;
+                rb_tci.layer_count_or_depth = 1;
+                rb_tci.num_levels = 1;
+                rb_tci.sample_count = SDL_GPU_SAMPLECOUNT_1;
+                readback_rt_ = SDL_CreateGPUTexture(device_, &rb_tci);
+            }
             if (!readback_xfer_) {
                 SDL_GPUTransferBufferCreateInfo rb_ci{};
                 rb_ci.usage = SDL_GPU_TRANSFERBUFFERUSAGE_DOWNLOAD;
                 rb_ci.size = static_cast<Uint32>(fb_bytes);
                 readback_xfer_ = SDL_CreateGPUTransferBuffer(device_, &rb_ci);
             }
-            if (readback_xfer_) {
+            if (readback_rt_ && readback_xfer_) {
+                // Blit active GXCopyDisp EFB rect (e.g. 640x456) to 640x480 output matching Wii VI Y-scaling
+                SDL_GPUBlitInfo rblit{};
+                rblit.source.texture = color_rt_;
+                rblit.source.x = src_x;
+                rblit.source.y = src_y;
+                rblit.source.w = src_w;
+                rblit.source.h = src_h;
+                rblit.destination.texture = readback_rt_;
+                rblit.destination.w = fb_w_;
+                rblit.destination.h = fb_h_;
+                rblit.load_op = SDL_GPU_LOADOP_DONT_CARE;
+                rblit.filter = SDL_GPU_FILTER_LINEAR;
+                SDL_BlitGPUTexture(cmd, &rblit);
+
                 if (SDL_GPUCopyPass* dl = SDL_BeginGPUCopyPass(cmd)) {
                     SDL_GPUTextureRegion src{};
-                    src.texture = color_rt_;
+                    src.texture = readback_rt_;
                     src.w = fb_w_;
                     src.h = fb_h_;
                     src.d = 1;
@@ -1580,11 +1690,13 @@ private:
         vbd.pitch = sizeof(gx::DrawVertex);
         vbd.input_rate = SDL_GPU_VERTEXINPUTRATE_VERTEX;
 
-        SDL_GPUVertexAttribute attrs[4] = {};
+        SDL_GPUVertexAttribute attrs[6] = {};
         attrs[0] = {0, 0, SDL_GPU_VERTEXELEMENTFORMAT_FLOAT4, 0};
         attrs[1] = {1, 0, SDL_GPU_VERTEXELEMENTFORMAT_FLOAT4, 16};
         attrs[2] = {2, 0, SDL_GPU_VERTEXELEMENTFORMAT_FLOAT4, 32};
         attrs[3] = {3, 0, SDL_GPU_VERTEXELEMENTFORMAT_FLOAT4, 48};
+        attrs[4] = {4, 0, SDL_GPU_VERTEXELEMENTFORMAT_FLOAT4, 64};
+        attrs[5] = {5, 0, SDL_GPU_VERTEXELEMENTFORMAT_FLOAT4, 80};
 
         SDL_GPUColorTargetDescription ctd{};
         ctd.format = SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM;
@@ -1617,7 +1729,7 @@ private:
         pci.vertex_input_state.vertex_buffer_descriptions = &vbd;
         pci.vertex_input_state.num_vertex_buffers = 1;
         pci.vertex_input_state.vertex_attributes = attrs;
-        pci.vertex_input_state.num_vertex_attributes = 4;
+        pci.vertex_input_state.num_vertex_attributes = 6;
         pci.primitive_type = SDL_GPU_PRIMITIVETYPE_TRIANGLELIST;
         pci.rasterizer_state.fill_mode = SDL_GPU_FILLMODE_FILL;
         pci.rasterizer_state.front_face = SDL_GPU_FRONTFACE_CLOCKWISE;
@@ -1648,6 +1760,8 @@ private:
     bool window_claimed_ = false;
     uint32_t fb_w_ = 640;
     uint32_t fb_h_ = 480;
+    uint32_t efb_w_ = 640;
+    uint32_t efb_h_ = 528;
     uint32_t scale_ = 1;
     bool widescreen_ = false;
 
@@ -1655,6 +1769,7 @@ private:
     SDL_GPUShader* fs_ = nullptr;
     SDL_GPUTexture* color_rt_ = nullptr;
     SDL_GPUTexture* depth_rt_ = nullptr;
+    SDL_GPUTexture* readback_rt_ = nullptr;
     SDL_GPUTexture* dummy_tex_ = nullptr;
     SDL_GPUSampler* samplers_[3][3] = {};
 
@@ -1679,8 +1794,12 @@ private:
     std::vector<PendingTex> uploads_;
     std::vector<std::array<SDL_GPUTexture*, 8>> draw_gpu_texs_;
 
+    struct CachedGpuTex {
+        SDL_GPUTexture* tex = nullptr;
+        uint32_t data_hash = 0;
+    };
     std::unordered_map<uint64_t, SDL_GPUGraphicsPipeline*> pipelines_;
-    std::unordered_map<gx::TextureKey, SDL_GPUTexture*, gx::TextureKeyHash> tex_cache_;
+    std::unordered_map<gx::TextureKey, CachedGpuTex, gx::TextureKeyHash> tex_cache_;
     std::unordered_map<uint32_t, EfbTextureEntry> efb_texs_;
 };
 

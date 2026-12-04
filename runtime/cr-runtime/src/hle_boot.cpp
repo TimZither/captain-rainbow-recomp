@@ -2,12 +2,15 @@
 #include "cr/hle_nand.hpp"
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <fstream>
 #include <thread>
+#include <unordered_map>
 #include <unordered_set>
 #include <vector>
 
@@ -92,6 +95,156 @@ struct HleSession {
     std::unordered_set<uint32_t> trace_seen;
     std::unordered_set<uint32_t> mmio_read_logged;
     std::unordered_set<uint32_t> mmio_write_logged;
+
+    // Runtime Shift-JIS / ASCII OSFont atlas (populated from game's own BRFNT if present, else 5x7 ASCII)
+    struct BrfntReader {
+        bool loaded = false;
+        std::vector<uint8_t> data;
+        uint8_t cell_w = 0;
+        uint8_t cell_h = 0;
+        uint32_t sheet_size = 0;
+        uint16_t sheet_num = 0;
+        uint16_t sheet_fmt = 0;
+        uint16_t cols = 0;
+        uint16_t rows = 0;
+        uint16_t sheet_w = 0;
+        uint16_t sheet_h = 0;
+        uint32_t sheet_off = 0;
+        std::unordered_map<uint16_t, uint16_t> cmap;   // Shift-JIS code -> glyph index
+        std::vector<uint8_t> widths;                   // glyph index -> char advance width
+
+        static uint16_t rd16(const uint8_t* p) noexcept {
+            return static_cast<uint16_t>((static_cast<uint16_t>(p[0]) << 8u) | p[1]);
+        }
+        static uint32_t rd32(const uint8_t* p) noexcept {
+            return (static_cast<uint32_t>(p[0]) << 24u) |
+                   (static_cast<uint32_t>(p[1]) << 16u) |
+                   (static_cast<uint32_t>(p[2]) << 8u) |
+                   static_cast<uint32_t>(p[3]);
+        }
+
+        bool load(const std::string& host_path) {
+            loaded = false;
+            data.clear();
+            cmap.clear();
+            widths.clear();
+            std::ifstream ifs(host_path, std::ios::binary | std::ios::ate);
+            if (!ifs) return false;
+            const auto sz = ifs.tellg();
+            if (sz < 32 || sz > 16 * 1024 * 1024) return false;
+            data.resize(static_cast<size_t>(sz));
+            ifs.seekg(0, std::ios::beg);
+            if (!ifs.read(reinterpret_cast<char*>(data.data()), sz)) return false;
+            if (std::memcmp(data.data(), "RFNT", 4) != 0) return false;
+
+            const uint16_t hdr_sz = rd16(data.data() + 12u);
+            const uint16_t num_blocks = rd16(data.data() + 14u);
+            size_t off = hdr_sz;
+            for (uint16_t b = 0; b < num_blocks && off + 8u <= data.size(); ++b) {
+                const uint8_t* blk = data.data() + off;
+                const uint32_t bsz = rd32(blk + 4u);
+                if (bsz < 8u || off + bsz > data.size()) break;
+                if (std::memcmp(blk, "TGLP", 4) == 0 && bsz >= 32u) {
+                    cell_w = blk[8];
+                    cell_h = blk[9];
+                    sheet_size = rd32(blk + 12u);
+                    sheet_num = rd16(blk + 16u);
+                    sheet_fmt = rd16(blk + 18u);
+                    cols = rd16(blk + 20u);
+                    rows = rd16(blk + 22u);
+                    sheet_w = rd16(blk + 24u);
+                    sheet_h = rd16(blk + 26u);
+                    sheet_off = rd32(blk + 28u);
+                } else if (std::memcmp(blk, "CWDH", 4) == 0 && bsz >= 16u) {
+                    const uint16_t s0 = rd16(blk + 8u);
+                    const uint16_t s1 = rd16(blk + 10u);
+                    if (s1 >= s0) {
+                        if (widths.size() <= s1) widths.resize(static_cast<size_t>(s1) + 1u, 16u);
+                        const size_t cnt = static_cast<size_t>(s1 - s0) + 1u;
+                        for (size_t i = 0; i < cnt && 16u + i * 3u + 2u < bsz; ++i) {
+                            const int8_t cw = static_cast<int8_t>(blk[16u + i * 3u + 2u]);
+                            widths[s0 + i] = static_cast<uint8_t>(std::clamp<int>(cw, 4, 24));
+                        }
+                    }
+                } else if (std::memcmp(blk, "CMAP", 4) == 0 && bsz >= 22u) {
+                    const uint16_t c0 = rd16(blk + 8u);
+                    const uint16_t c1 = rd16(blk + 10u);
+                    const uint16_t mtype = rd16(blk + 12u);
+                    if (mtype == 0u) {
+                        const uint16_t g0 = rd16(blk + 20u);
+                        for (uint32_t c = c0; c <= c1; ++c) {
+                            cmap[static_cast<uint16_t>(c)] = static_cast<uint16_t>(g0 + (c - c0));
+                        }
+                    } else if (mtype == 1u) {
+                        for (uint32_t c = c0; c <= c1; ++c) {
+                            const size_t eo = 20u + static_cast<size_t>(c - c0) * 2u;
+                            if (eo + 2u > bsz) break;
+                            const uint16_t g = rd16(blk + eo);
+                            if (g != 0xFFFFu) cmap[static_cast<uint16_t>(c)] = g;
+                        }
+                    } else if (mtype == 2u) {
+                        const uint16_t cnt = rd16(blk + 20u);
+                        for (uint16_t i = 0; i < cnt && 22u + static_cast<size_t>(i) * 4u + 4u <= bsz; ++i) {
+                            const uint16_t c = rd16(blk + 22u + i * 4u);
+                            const uint16_t g = rd16(blk + 24u + i * 4u);
+                            if (g != 0xFFFFu) cmap[c] = g;
+                        }
+                    }
+                }
+                off += bsz;
+            }
+            loaded = (sheet_fmt == 0u && cols > 0u && rows > 0u && sheet_w > 0u && sheet_h > 0u &&
+                      sheet_size > 0u && !cmap.empty());
+            return loaded;
+        }
+
+        uint8_t sample_i4(uint16_t glyph_idx, uint32_t gx, uint32_t gy) const noexcept {
+            const uint32_t per_sheet = static_cast<uint32_t>(cols) * static_cast<uint32_t>(rows);
+            if (per_sheet == 0u || gx >= cell_w || gy >= cell_h) return 0u;
+            const uint32_t sheet = glyph_idx / per_sheet;
+            if (sheet >= sheet_num) return 0u;
+            const uint32_t local = glyph_idx % per_sheet;
+            const uint32_t col = local % cols;
+            const uint32_t row = local / cols;
+            // NW4R BRFNT TGLP cells include a 1px separator border around each glyph
+            const uint32_t sx = col * (static_cast<uint32_t>(cell_w) + 1u) + 1u + gx;
+            const uint32_t sy = row * (static_cast<uint32_t>(cell_h) + 1u) + 1u + gy;
+            if (sx >= sheet_w || sy >= sheet_h) return 0u;
+            const uint32_t tx = sx >> 3u;
+            const uint32_t ty = sy >> 3u;
+            const uint32_t lx = sx & 7u;
+            const uint32_t ly = sy & 7u;
+            const size_t byte_off = static_cast<size_t>(sheet_off) +
+                                    static_cast<size_t>(sheet) * sheet_size +
+                                    (static_cast<size_t>(ty) * (sheet_w >> 3u) + tx) * 32u +
+                                    ly * 4u + (lx >> 1u);
+            if (byte_off >= data.size()) return 0u;
+            const uint8_t b = data[byte_off];
+            return ((lx & 1u) == 0u) ? static_cast<uint8_t>(b >> 4u) : static_cast<uint8_t>(b & 0xFu);
+        }
+    };
+
+    struct OsFontAtlas {
+        static constexpr uint32_t kCols = 25u;
+        static constexpr uint32_t kRows = 11u;
+        static constexpr uint32_t kCellW = 20u;
+        static constexpr uint32_t kCellH = 22u;
+        static constexpr uint32_t kSheetW = 512u;
+        static constexpr uint32_t kSheetH = 256u;
+        static constexpr uint32_t kSheetBytes = (kSheetW * kSheetH) / 2u; // 0x10000 (64 KB)
+        static constexpr uint32_t kWidthOff = 0x40u;
+        static constexpr uint32_t kSheetOff = 0x400u;
+        static constexpr uint32_t kFirstDynSlot = 95u;
+        static constexpr uint32_t kMaxSlots = kCols * kRows; // 275
+
+        bool ready = false;
+        uint32_t hdr_addr = 0u;
+        uint32_t next_dyn_slot = kFirstDynSlot;
+        BrfntReader brfnt;
+        std::vector<uint8_t> linear_i4;
+        std::unordered_map<uint16_t, uint32_t> code_to_slot;
+        std::array<uint16_t, kMaxSlots> slot_to_code = {};
+    } font_atlas;
 };
 
 HleSession g_session;
@@ -491,93 +644,217 @@ static constexpr uint8_t kAscii5x7[95][7] = {
     {0x00,0x08,0x15,0x02,0x00,0x00,0x00}, // '~'
 };
 
-void hle_os_init_font(PpcContext& ctx, Memory& mem) {
-    // BOOL OSInitFont(OSFontHeader* fontData)
-    const uint32_t hdr = ctx.r[3];
-    if (hdr != 0u) {
-        constexpr uint32_t kCols = 16u;
-        constexpr uint32_t kRows = 8u;
-        constexpr uint32_t kCellW = 16u;
-        constexpr uint32_t kCellH = 24u;
-        constexpr uint32_t kSheetW = kCols * kCellW; // 256
-        constexpr uint32_t kSheetH = kRows * kCellH; // 192
-        constexpr uint32_t kSheetBytes = (kSheetW * kSheetH) / 2u; // 0x6000 (I4)
-        constexpr uint32_t kWidthOff = 0x40u;
-        constexpr uint32_t kSheetOff = 0x200u;
-
-        if (!mem.zero_bytes(hdr, kSheetOff + kSheetBytes)) {
-            ctx.r[3] = 0u;
-            return;
+void flush_font_tiles(Memory& mem, const HleSession::OsFontAtlas& atlas,
+                      uint32_t x0, uint32_t y0, uint32_t w, uint32_t h) {
+    using A = HleSession::OsFontAtlas;
+    const uint32_t tx0 = x0 >> 3u;
+    const uint32_t ty0 = y0 >> 3u;
+    const uint32_t tx1 = std::min<uint32_t>((x0 + w + 7u) >> 3u, A::kSheetW >> 3u);
+    const uint32_t ty1 = std::min<uint32_t>((y0 + h + 7u) >> 3u, A::kSheetH >> 3u);
+    const uint32_t tiles_per_row = A::kSheetW >> 3u;
+    for (uint32_t ty = ty0; ty < ty1; ++ty) {
+        for (uint32_t tx = tx0; tx < tx1; ++tx) {
+            uint32_t dst = atlas.hdr_addr + A::kSheetOff + (ty * tiles_per_row + tx) * 32u;
+            const uint32_t bx = tx << 3u;
+            const uint32_t by = ty << 3u;
+            for (uint32_t y = 0; y < 8u; ++y) {
+                for (uint32_t x = 0; x < 8u; x += 2u) {
+                    const uint8_t p0 = atlas.linear_i4[(by + y) * A::kSheetW + (bx + x)];
+                    const uint8_t p1 = atlas.linear_i4[(by + y) * A::kSheetW + (bx + x + 1u)];
+                    mem.write8(dst++, static_cast<uint8_t>((p0 << 4u) | p1));
+                }
+            }
         }
-        mem.write16(hdr + 0x00u, 0u);          // fontType = OS_FONT_ENCODE_ANSI
-        mem.write16(hdr + 0x02u, 0x20u);       // firstChar
-        mem.write16(hdr + 0x04u, 0x7Eu);       // lastChar
-        mem.write16(hdr + 0x06u, 0x3Fu);       // invalChar ('?')
-        mem.write16(hdr + 0x08u, 18u);         // ascent
-        mem.write16(hdr + 0x0Au, 6u);          // descent
-        mem.write16(hdr + 0x0Cu, 12u);         // width
-        mem.write16(hdr + 0x0Eu, 24u);         // leading
-        mem.write16(hdr + 0x10u, kCellW);      // cellWidth
-        mem.write16(hdr + 0x12u, kCellH);      // cellHeight
-        mem.write32(hdr + 0x14u, kSheetBytes); // sheetSize
-        mem.write16(hdr + 0x18u, 0u);          // sheetFormat (GX_TF_I4)
-        mem.write16(hdr + 0x1Au, kCols);       // sheetColumn
-        mem.write16(hdr + 0x1Cu, kRows);       // sheetRow
-        mem.write16(hdr + 0x1Eu, kSheetW);     // sheetWidth
-        mem.write16(hdr + 0x20u, kSheetH);     // sheetHeight
-        mem.write16(hdr + 0x22u, kWidthOff);   // widthTable offset
-        mem.write32(hdr + 0x24u, kSheetOff);   // sheetImage offset
-        mem.write32(hdr + 0x28u, kSheetBytes); // sheetFullSize
+    }
+}
 
-        // Populate character width table (12px proportional width)
-        for (uint32_t c = 0; c < 95u; ++c) {
-            mem.write8(hdr + kWidthOff + c, (c == 0u) ? 8u : 12u);
+void write_atlas_glyph(Memory& mem, HleSession::OsFontAtlas& atlas, uint32_t slot, uint16_t code) {
+    using A = HleSession::OsFontAtlas;
+    const uint32_t cx = (slot % A::kCols) * A::kCellW;
+    const uint32_t cy = (slot / A::kCols) * A::kCellH;
+
+    // Clear cell first
+    for (uint32_t y = 0; y < A::kCellH; ++y) {
+        std::memset(atlas.linear_i4.data() + (cy + y) * A::kSheetW + cx, 0, A::kCellW);
+    }
+
+    uint8_t adv_w = (code == 0x20u) ? 8u : ((code >= 0x8100u) ? 18u : 12u);
+    bool rendered = false;
+
+    if (atlas.brfnt.loaded) {
+        if (auto it = atlas.brfnt.cmap.find(code); it != atlas.brfnt.cmap.end()) {
+            const uint16_t gidx = it->second;
+            const uint32_t gw = std::min<uint32_t>(atlas.brfnt.cell_w, A::kCellW);
+            const uint32_t gh = std::min<uint32_t>(atlas.brfnt.cell_h, A::kCellH);
+            for (uint32_t y = 0; y < gh; ++y) {
+                for (uint32_t x = 0; x < gw; ++x) {
+                    atlas.linear_i4[(cy + y) * A::kSheetW + (cx + x)] = atlas.brfnt.sample_i4(gidx, x, y);
+                }
+            }
+            if (gidx < atlas.brfnt.widths.size()) {
+                adv_w = atlas.brfnt.widths[gidx];
+            }
+            rendered = true;
         }
+    }
 
-        // Rasterize 5x7 glyphs scaled 2x into GX_TF_I4 (8x8 tiled) sheet
-        std::vector<uint8_t> linear(kSheetW * kSheetH, 0u);
-        for (uint32_t idx = 0; idx < 95u; ++idx) {
-            const uint32_t cx = (idx % kCols) * kCellW;
-            const uint32_t cy = (idx / kCols) * kCellH;
-            for (uint32_t r = 0; r < 7u; ++r) {
-                const uint8_t bits = kAscii5x7[idx][r];
-                for (uint32_t b = 0; b < 5u; ++b) {
-                    if (bits & (0x10u >> b)) {
-                        for (uint32_t dy = 0; dy < 2u; ++dy) {
-                            for (uint32_t dx = 0; dx < 2u; ++dx) {
-                                const uint32_t px = cx + 2u + b * 2u + dx;
-                                const uint32_t py = cy + 4u + r * 2u + dy;
-                                if (px < kSheetW && py < kSheetH) {
-                                    linear[py * kSheetW + px] = 0xFu;
-                                }
+    if (!rendered && code >= 0x20u && code <= 0x7Eu) {
+        const uint32_t idx = code - 0x20u;
+        for (uint32_t r = 0; r < 7u; ++r) {
+            const uint8_t bits = kAscii5x7[idx][r];
+            for (uint32_t b = 0; b < 5u; ++b) {
+                if (bits & (0x10u >> b)) {
+                    for (uint32_t dy = 0; dy < 2u; ++dy) {
+                        for (uint32_t dx = 0; dx < 2u; ++dx) {
+                            const uint32_t px = cx + 2u + b * 2u + dx;
+                            const uint32_t py = cy + 4u + r * 2u + dy;
+                            if (px < A::kSheetW && py < A::kSheetH) {
+                                atlas.linear_i4[py * A::kSheetW + px] = 0xFu;
                             }
                         }
                     }
                 }
             }
         }
-        // Swizzle into 8x8 I4 tiles at hdr + kSheetOff
-        uint32_t out_off = hdr + kSheetOff;
-        for (uint32_t by = 0; by < kSheetH; by += 8u) {
-            for (uint32_t bx = 0; bx < kSheetW; bx += 8u) {
-                for (uint32_t y = 0; y < 8u; ++y) {
-                    for (uint32_t x = 0; x < 8u; x += 2u) {
-                        const uint8_t p0 = linear[(by + y) * kSheetW + (bx + x)];
-                        const uint8_t p1 = linear[(by + y) * kSheetW + (bx + x + 1u)];
-                        mem.write8(out_off++, static_cast<uint8_t>((p0 << 4u) | p1));
-                    }
-                }
+        adv_w = (code == 0x20u) ? 8u : 12u;
+    }
+
+    mem.write8(atlas.hdr_addr + A::kWidthOff + slot, adv_w);
+    flush_font_tiles(mem, atlas, cx, cy, A::kCellW, A::kCellH);
+}
+
+void hle_os_init_font(PpcContext& ctx, Memory& mem) {
+    // BOOL OSInitFont(OSFontHeader* fontData)
+    using A = HleSession::OsFontAtlas;
+    const uint32_t hdr = ctx.r[3];
+    if (hdr != 0u) {
+        auto& st = RuntimeState::instance();
+        auto& atlas = g_session.font_atlas;
+        atlas.ready = false;
+        atlas.hdr_addr = hdr;
+        atlas.next_dyn_slot = A::kFirstDynSlot;
+        atlas.code_to_slot.clear();
+        atlas.slot_to_code.fill(0u);
+        atlas.linear_i4.assign(A::kSheetW * A::kSheetH, 0u);
+
+        // Load Captain Rainbow's own Shift-JIS BRFNT from the user's extracted DATA/files/ if available
+        if (!atlas.brfnt.loaded) {
+            const int32_t fnt_entry = st.boot.lookup_path("/fnt/dfp_kyougeki_w5.brfnt");
+            if (const FstEntry* e = st.boot.get_entry(fnt_entry)) {
+                (void)atlas.brfnt.load(e->host_path);
             }
         }
 
-        // Set RVL SDK OSFont globals so OSGetFontTexture / RomFont resolve the sheet!
-        mem.write16(ctx.r[13] - 29160u, 0u);          // FontEncode = ANSI
-        mem.write32(ctx.r[13] - 26216u, 0x802536B8u); // Default char map fn
+        if (!mem.zero_bytes(hdr, A::kSheetOff + A::kSheetBytes)) {
+            ctx.r[3] = 0u;
+            return;
+        }
+        mem.write16(hdr + 0x00u, 1u);             // fontType = OS_FONT_ENCODE_SJIS
+        mem.write16(hdr + 0x02u, 0x20u);          // firstChar
+        mem.write16(hdr + 0x04u, 0x7Eu);          // lastChar
+        mem.write16(hdr + 0x06u, 0x3Fu);          // invalChar ('?')
+        mem.write16(hdr + 0x08u, 17u);            // ascent
+        mem.write16(hdr + 0x0Au, 5u);             // descent
+        mem.write16(hdr + 0x0Cu, 16u);            // width
+        mem.write16(hdr + 0x0Eu, 22u);            // leading
+        mem.write16(hdr + 0x10u, A::kCellW);      // cellWidth (20)
+        mem.write16(hdr + 0x12u, A::kCellH);      // cellHeight (22)
+        mem.write32(hdr + 0x14u, A::kSheetBytes); // sheetSize (0x10000)
+        mem.write16(hdr + 0x18u, 0u);             // sheetFormat (GX_TF_I4)
+        mem.write16(hdr + 0x1Au, A::kCols);       // sheetColumn (25)
+        mem.write16(hdr + 0x1Cu, A::kRows);       // sheetRow (11)
+        mem.write16(hdr + 0x1Eu, A::kSheetW);     // sheetWidth (512)
+        mem.write16(hdr + 0x20u, A::kSheetH);     // sheetHeight (256)
+        mem.write16(hdr + 0x22u, A::kWidthOff);   // widthTable offset
+        mem.write32(hdr + 0x24u, A::kSheetOff);   // sheetImage offset
+        mem.write32(hdr + 0x28u, A::kSheetBytes); // sheetFullSize
+
+        // Pre-populate ASCII 0x20..0x7E in slots 0..94
+        for (uint32_t c = 0; c < 95u; ++c) {
+            const uint16_t code = static_cast<uint16_t>(0x20u + c);
+            atlas.code_to_slot[code] = c;
+            atlas.slot_to_code[c] = code;
+            write_atlas_glyph(mem, atlas, c, code);
+        }
+        atlas.ready = true;
+        if (st.gx) {
+            st.gx->notify_dynamic_tex_write(hdr + A::kSheetOff);
+        }
+
+        // Set RVL SDK OSFont globals so OSGetFontTexture / OSGetFontWidth resolve through GetFontCode!
+        mem.write16(ctx.r[13] - 29160u, 1u);          // FontEncode = SJIS
+        mem.write32(ctx.r[13] - 26216u, 0x802536B8u); // Default char map fn (GetFontCode)
         mem.write32(ctx.r[13] - 26204u, hdr);         // FontDataANSI
         mem.write32(ctx.r[13] - 26208u, hdr);         // FontDataSJIS
+        std::printf("[HLE] OSInitFont(hdr=0x%08X) -> TRUE (512x256 I4 %s, %zu CMAP glyphs)\n",
+                    hdr, atlas.brfnt.loaded ? "Shift-JIS BRFNT" : "ASCII fallback",
+                    atlas.brfnt.cmap.size());
     }
-    std::printf("[HLE] OSInitFont(hdr=0x%08X) -> TRUE (256x192 I4 ASCII font)\n", hdr);
     ctx.r[3] = 1u;
+}
+
+void hle_os_get_font_code(PpcContext& ctx, Memory& mem) {
+    // const char* GetFontCode(u16 encode, const char* str, OSFontHeader** outHdr, s32* outGlyphIdx)
+    using A = HleSession::OsFontAtlas;
+    const uint32_t str_ptr = ctx.r[4];
+    const uint32_t out_hdr_ptr = ctx.r[5];
+    const uint32_t out_idx_ptr = ctx.r[6];
+    auto& atlas = g_session.font_atlas;
+    if (!atlas.ready || str_ptr == 0u) {
+        if (out_hdr_ptr) mem.write32(out_hdr_ptr, atlas.hdr_addr);
+        if (out_idx_ptr) mem.write32(out_idx_ptr, 0u);
+        ctx.r[3] = str_ptr;
+        return;
+    }
+
+    const uint8_t c0 = mem.read8(str_ptr);
+    if (c0 == 0u) {
+        if (out_hdr_ptr) mem.write32(out_hdr_ptr, atlas.hdr_addr);
+        if (out_idx_ptr) mem.write32(out_idx_ptr, 0u);
+        ctx.r[3] = str_ptr;
+        return;
+    }
+
+    uint16_t code = c0;
+    uint32_t next_ptr = str_ptr + 1u;
+    const bool is_sjis_lead = (c0 >= 0x81u && c0 <= 0x9Fu) || (c0 >= 0xE0u && c0 <= 0xFCu);
+    if (is_sjis_lead) {
+        const uint8_t c1 = mem.read8(str_ptr + 1u);
+        if (c1 >= 0x40u && c1 <= 0xFCu && c1 != 0x7Fu) {
+            code = static_cast<uint16_t>((static_cast<uint16_t>(c0) << 8u) | c1);
+            next_ptr = str_ptr + 2u;
+        }
+    }
+
+    uint32_t slot = 0u;
+    if (code >= 0x20u && code <= 0x7Eu) {
+        slot = static_cast<uint32_t>(code - 0x20u);
+    } else if (auto it = atlas.code_to_slot.find(code); it != atlas.code_to_slot.end()) {
+        slot = it->second;
+    } else if (code == 0x8140u || code < 0x20u) {
+        // Fullwidth space / control character -> blank space
+        slot = 0u;
+    } else {
+        // Allocate dynamic glyph slot in the 512x256 I4 atlas and rasterize from BRFNT on demand
+        slot = atlas.next_dyn_slot++;
+        if (atlas.next_dyn_slot >= A::kMaxSlots) {
+            atlas.next_dyn_slot = A::kFirstDynSlot;
+        }
+        if (const uint16_t evicted = atlas.slot_to_code[slot]; evicted != 0u) {
+            atlas.code_to_slot.erase(evicted);
+        }
+        atlas.slot_to_code[slot] = code;
+        atlas.code_to_slot[code] = slot;
+        write_atlas_glyph(mem, atlas, slot, code);
+        auto& st = RuntimeState::instance();
+        if (st.gx) {
+            st.gx->notify_dynamic_tex_write(atlas.hdr_addr + A::kSheetOff);
+        }
+    }
+
+    if (out_hdr_ptr) mem.write32(out_hdr_ptr, atlas.hdr_addr);
+    if (out_idx_ptr) mem.write32(out_idx_ptr, slot);
+    ctx.r[3] = next_ptr;
 }
 
 void ensure_scheduler(Memory& mem) {
@@ -790,8 +1067,8 @@ void hle_kpad_read(PpcContext& ctx, Memory& mem) {
     if (st.config.auto_press_a) {
         if (st.frame_count >= 460u && st.frame_count < 640u) {
             // Aim IR pointer at the left "New Game" TV knob on the title screen
-            in.ir_x = -0.30f;
-            in.ir_y = 0.62f;
+            in.ir_x = st.config.renderer.widescreen ? -0.24f : -0.30f;
+            in.ir_y = st.config.renderer.widescreen ? 0.72f : 0.62f;
             in.ir_valid = true;
         } else if (st.frame_count >= 640u && st.frame_count < 900u) {
             // Aim IR pointer at Save Slot 1 on the Save Select screen
@@ -984,6 +1261,7 @@ void install_r7cj01_hooks(DispatchTable& table, Memory& mem, const WiiBootImage&
     table.register_hle(0x8024D6B8u, &hle_noop_ret0);            // __OSInitSTM / PlayTime
     table.register_hle(0x8024F448u, &hle_noop_ret0);            // __OSInitAudioSystem (DSP boot poll)
     table.register_hle(0x80250598u, &hle_os_panic);             // OSPanic
+    table.register_hle(0x802536B8u, &hle_os_get_font_code);     // GetFontCode (Shift-JIS + ASCII dynamic atlas)
     table.register_hle(0x80253E6Cu, &hle_os_init_font);         // OSInitFont
     table.register_hle(0x802541ACu, &hle_os_disable_interrupts);// OSDisableInterrupts
     table.register_hle(0x802541D4u, &hle_os_restore_interrupts);// OSRestoreInterrupts

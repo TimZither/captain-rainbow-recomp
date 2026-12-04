@@ -172,6 +172,7 @@ void GxFifoProcessor::reset() {
     std::memset(array_base_, 0, sizeof(array_base_));
     std::memset(array_stride_, 0, sizeof(array_stride_));
     matindex_a_ = 0;
+    matindex_b_ = 0;
     xf_pos_mtx_.fill(0.0f);
     // Identity default for matrix 0 (mirrored into wrap-around padding)
     xf_pos_mtx_[0] = xf_pos_mtx_[256] = 1.0f;
@@ -179,6 +180,11 @@ void GxFifoProcessor::reset() {
     xf_pos_mtx_[10] = xf_pos_mtx_[266] = 1.0f;
     xf_nrm_mtx_.fill(0.0f);
     xf_dual_mtx_.fill(0.0f);
+    // Identity default for GX_PTIDENTITY (dual index 61 -> row 244)
+    xf_dual_mtx_[244] = 1.0f;
+    xf_dual_mtx_[249] = 1.0f;
+    xf_dual_mtx_[254] = 1.0f;
+    xf_dual_tex_enable_ = false;
     xf_proj_[0] = 1.0f; xf_proj_[1] = 0.0f; xf_proj_[2] = 1.0f;
     xf_proj_[3] = 0.0f; xf_proj_[4] = -1.0f; xf_proj_[5] = 0.0f;
     xf_proj_type_ = 1u;
@@ -197,6 +203,10 @@ void GxFifoProcessor::reset() {
     bp_regs_.fill(0);
     bp_regs_[0x41u] = 0x18u;       // CMODE0: color & alpha update enabled by default
     bp_regs_[0xF3u] = 0x003F0000u; // ALPHACOMPARE: ALWAYS AND ALWAYS by default
+    for (uint32_t t = 0; t < 4u; ++t) {
+        bp_regs_[0xF6u + t * 2u] = 0x4u; // Identity swap table RG (R=0, G=1)
+        bp_regs_[0xF7u + t * 2u] = 0xEu; // Identity swap table BA (B=2, A=3)
+    }
     bp_mask_ = 0xFFFFFFu;
     for (int i = 0; i < 4; ++i) {
         const float def_tev = (i < 2) ? 0.0f : 1.0f;
@@ -211,8 +221,10 @@ void GxFifoProcessor::reset() {
     current_frame_.vertices.reserve(131072);
     current_frame_.draws.reserve(2048);
     tex_cache_.clear();
+    dynamic_tex_gen_.clear();
     frame_counter_ = 0;
     efb_copy_count_ = 0;
+    tex_inval_count_ = 0;
     total_wg_bytes_ = 0;
     total_draw_calls_ = 0;
     total_triangles_ = 0;
@@ -359,6 +371,8 @@ size_t GxFifoProcessor::try_consume_command(const uint8_t* buf, size_t avail, bo
 void GxFifoProcessor::handle_cp_reg(uint8_t reg, uint32_t val) {
     if (reg == 0x30u) {
         matindex_a_ = val;
+    } else if (reg == 0x40u) {
+        matindex_b_ = val;
     } else if (reg == 0x50u) {
         if (vcd_lo_ != val) { vcd_lo_ = val; vtx_size_dirty_ = true; }
     } else if (reg == 0x60u) {
@@ -424,6 +438,8 @@ void GxFifoProcessor::handle_xf_reg(uint16_t addr, uint32_t val) {
         xf_color_ctrl_[addr - 0x100Eu] = val;
     } else if (addr == 0x1010u || addr == 0x1011u) {
         xf_alpha_ctrl_[addr - 0x1010u] = val;
+    } else if (addr == 0x1012u) {
+        xf_dual_tex_enable_ = (val & 1u) != 0u;
     } else if (addr == 0x1018u) {
         xf_num_texgens_ = val & 0xFu;
     } else if (addr >= 0x101Au && addr <= 0x101Fu) {
@@ -507,9 +523,10 @@ void GxFifoProcessor::handle_bp_reg(uint8_t reg, uint32_t val) {
         }
         draw_state_dirty_ = true;
     }
-    // Texture cache invalidate (GXInvalidateTexAll): deferred to frame boundary if cache grows large
+    // Texture cache invalidate (GXInvalidateTexAll): mark state dirty so dynamic textures re-hash cleanly
     else if (reg == 0x66u) {
-        // Eviction happens in present_frame() so in-flight draws within the current frame stay valid
+        ++tex_inval_count_;
+        draw_state_dirty_ = true;
     }
     // TEV color & konst registers (BP 0xE0..0xE7)
     else if (reg >= 0xE0u && reg <= 0xE7u) {
@@ -552,6 +569,16 @@ void GxFifoProcessor::handle_bp_reg(uint8_t reg, uint32_t val) {
         current_frame_.clear_color[3] = static_cast<float>((ar >> 8u) & 0xFFu) / 255.0f;
 
         if (copy_to_xfb) {
+            const uint32_t src_tl = bp_regs_[0x49u];
+            const uint32_t src_wh = bp_regs_[0x4Au];
+            const uint32_t sx = src_tl & 0x3FFu;
+            const uint32_t sy = (src_tl >> 10u) & 0x3FFu;
+            const uint32_t sw = (src_wh != 0u) ? ((src_wh & 0x3FFu) + 1u) : 640u;
+            const uint32_t sh = (src_wh != 0u) ? (((src_wh >> 10u) & 0x3FFu) + 1u) : 480u;
+            current_frame_.disp_src_x = std::min<uint32_t>(sx, 639u);
+            current_frame_.disp_src_y = std::min<uint32_t>(sy, 527u);
+            current_frame_.disp_src_w = std::clamp<uint32_t>(sw, 1u, 640u - current_frame_.disp_src_x);
+            current_frame_.disp_src_h = std::clamp<uint32_t>(sh, 1u, 528u - current_frame_.disp_src_y);
             ++efb_copy_count_;
             present_frame();
         } else if (!current_frame_.draws.empty()) {
@@ -566,6 +593,8 @@ void GxFifoProcessor::handle_bp_reg(uint8_t reg, uint32_t val) {
             const bool half_scale = (val & (1u << 10u)) != 0u;
             const uint32_t dst_w = half_scale ? std::max<uint32_t>(1u, src_w / 2u) : src_w;
             const uint32_t dst_h = half_scale ? std::max<uint32_t>(1u, src_h / 2u) : src_h;
+            const uint8_t copy_fmt = static_cast<uint8_t>(((val >> 4u) & 7u) | (((val >> 3u) & 1u) << 3u));
+            const bool is_depth_copy = (copy_fmt == 0xBu || copy_fmt == 0xCu);
             if (dst_phys != 0u && src_w > 0u && src_h > 0u && src_w <= 640u && src_h <= 528u) {
                 EfbCopyOp op{};
                 op.draw_end = static_cast<uint32_t>(current_frame_.draws.size());
@@ -576,6 +605,8 @@ void GxFifoProcessor::handle_bp_reg(uint8_t reg, uint32_t val) {
                 op.dst_va = phys_to_va(dst_phys);
                 op.dst_w = dst_w;
                 op.dst_h = dst_h;
+                op.copy_fmt = copy_fmt;
+                op.is_depth_copy = is_depth_copy;
                 op.clear_after = clear_after;
                 std::memcpy(op.clear_color, current_frame_.clear_color, sizeof(op.clear_color));
                 current_frame_.efb_copies.push_back(op);
@@ -685,13 +716,66 @@ uint32_t GxFifoProcessor::hash_tlut_slice(uint8_t format, uint32_t tlut_off, uin
     return h;
 }
 
-const DecodedTexture* GxFifoProcessor::get_or_decode_texture(const TextureKey& key) const {
+uint32_t GxFifoProcessor::hash_texture_ram(uint32_t guest_addr, uint16_t width, uint16_t height,
+                                           uint8_t format, uint32_t tlut_hash) const noexcept {
+    // Compute Wii tiled texture byte size for sampling
+    uint32_t bw = 4u, bh = 4u, bpt = 32u;
+    switch (format & 0xFu) {
+        case 0u: case 8u: case 14u: bw = 8u; bh = 8u; bpt = 32u; break; // I4, C4, CMPR
+        case 1u: case 2u: case 9u:  bw = 8u; bh = 4u; bpt = 32u; break; // I8, IA4, C8
+        case 3u: case 4u: case 5u: case 10u: bw = 4u; bh = 4u; bpt = 32u; break; // IA8, RGB565, RGB5A3, C14X2
+        case 6u: bw = 4u; bh = 4u; bpt = 64u; break; // RGBA8
+        default: bw = 4u; bh = 4u; bpt = 32u; break;
+    }
+    const uint32_t tiles_x = (static_cast<uint32_t>(width) + bw - 1u) / bw;
+    const uint32_t tiles_y = (static_cast<uint32_t>(height) + bh - 1u) / bh;
+    const size_t total_bytes = static_cast<size_t>(tiles_x) * static_cast<size_t>(tiles_y) * bpt;
+
+    uint32_t h = 2166136261u ^ tlut_hash;
+    if (auto it = dynamic_tex_gen_.find(guest_addr); it != dynamic_tex_gen_.end()) {
+        h ^= it->second * 2654435761u;
+        h *= 16777619u;
+    }
+    if (total_bytes < 4u) {
+        return h;
+    }
+    const uint8_t* p = mem_.translate_range(guest_addr, total_bytes);
+    if (!p) {
+        return h;
+    }
+    // Sample up to 64 evenly-spaced 32-bit words across the texture (catches THP video & dynamic updates in ~10ns)
+    const size_t words = total_bytes / 4u;
+    const size_t samples = std::min<size_t>(words, 64u);
+    const size_t stride = std::max<size_t>(1u, words / samples);
+    for (size_t i = 0; i < words; i += stride) {
+        uint32_t w = 0u;
+        std::memcpy(&w, p + i * 4u, 4u);
+        h ^= w;
+        h *= 16777619u;
+    }
+    uint32_t tail = 0u;
+    std::memcpy(&tail, p + total_bytes - 4u, 4u);
+    h ^= tail;
+    h *= 16777619u;
+    return h;
+}
+
+const DecodedTexture* GxFifoProcessor::get_or_decode_texture(const TextureKey& key, uint32_t data_hash) const {
     if (const auto it = tex_cache_.find(key); it != tex_cache_.end()) {
+        if (it->second.data_hash == data_hash) {
+            return &it->second;
+        }
+        // Dynamic guest RAM changed (e.g., THP movie frame or OSFont dynamic glyph) -> decode in-place!
+        if (decode_gx_texture(mem_, key.addr, key.width, key.height, key.format,
+                              tmem_.data(), key.tlut_off, key.tlut_fmt, it->second.rgba8)) {
+            it->second.data_hash = data_hash;
+        }
         return &it->second;
     }
     DecodedTexture tex;
     tex.width = key.width;
     tex.height = key.height;
+    tex.data_hash = data_hash;
     if (!decode_gx_texture(mem_, key.addr, key.width, key.height, key.format,
                            tmem_.data(), key.tlut_off, key.tlut_fmt, tex.rgba8)) {
         return nullptr;
@@ -708,9 +792,11 @@ void GxFifoProcessor::decode_draw_vertices(uint8_t vat, uint16_t vtx_count,
 
     // Hoist all draw-invariant attribute descriptors & guest RAM array base addresses
     const bool has_pmidx = (vcd_lo_ & 1u) != 0u;
-    uint32_t tex_midx_skip = 0u;
+    bool has_tmidx[8] = {};
+    bool any_tmidx = false;
     for (uint32_t t = 0; t < 8u; ++t) {
-        tex_midx_skip += ((vcd_lo_ >> (1u + t)) & 1u);
+        has_tmidx[t] = ((vcd_lo_ >> (1u + t)) & 1u) != 0u;
+        any_tmidx |= has_tmidx[t];
     }
 
     const uint32_t pos_attr = (vcd_lo_ >> 9u) & 3u;
@@ -781,14 +867,27 @@ void GxFifoProcessor::decode_draw_vertices(uint8_t vat, uint16_t vtx_count,
         }
     }
 
-    const uint32_t num_texgens = std::min<uint32_t>(std::max<uint32_t>(xf_num_texgens_, 2u), 4u);
-    uint32_t tc_src_idx[4];
-    uint32_t tc_midx[4];
+    const uint32_t num_texgens = std::min<uint32_t>(std::max<uint32_t>(xf_num_texgens_, 2u), 8u);
+    uint32_t tc_src_row[8] = {};
+    uint32_t tc_midx_def[8] = {};
+    uint32_t tc_proj[8] = {};
+    uint32_t tc_input_form[8] = {};
+    bool any_texgen_nrm = false;
     for (uint32_t t = 0; t < num_texgens; ++t) {
-        const uint32_t src_row = (xf_texmtx_info_[t] >> 7u) & 0x1Fu;
-        tc_src_idx[t] = (src_row >= 5u && src_row < 13u) ? (src_row - 5u) : t;
-        tc_midx[t] = (matindex_a_ >> (6u + 6u * t)) & 0x3Fu;
+        const uint32_t info = xf_texmtx_info_[t];
+        tc_proj[t] = (info >> 1u) & 1u;
+        tc_input_form[t] = (info >> 2u) & 1u;
+        tc_src_row[t] = (info >> 7u) & 0x1Fu;
+        if (tc_src_row[t] == 1u) {
+            any_texgen_nrm = true;
+        }
+        if (t < 4u) {
+            tc_midx_def[t] = (matindex_a_ >> (6u + 6u * t)) & 0x3Fu;
+        } else {
+            tc_midx_def[t] = (matindex_b_ >> (6u * (t - 4u))) & 0x3Fu;
+        }
     }
+    const bool decode_nrm = need_nrm || any_texgen_nrm;
 
     scratch_verts_.clear();
     if (scratch_verts_.capacity() < vtx_count) {
@@ -831,7 +930,14 @@ void GxFifoProcessor::decode_draw_vertices(uint8_t vat, uint16_t vtx_count,
         if (has_pmidx) {
             pos_mtx = vtx_data[pos++] & 0x3Fu;
         }
-        pos += tex_midx_skip;
+        uint32_t vtx_tmidx[8];
+        if (any_tmidx) {
+            for (uint32_t t = 0; t < 8u; ++t) {
+                vtx_tmidx[t] = has_tmidx[t] ? (vtx_data[pos++] & 0x3Fu) : tc_midx_def[t];
+            }
+        } else {
+            std::memcpy(vtx_tmidx, tc_midx_def, sizeof(vtx_tmidx));
+        }
 
         // Position
         float px = 0.0f, py = 0.0f, pz = 0.0f;
@@ -862,11 +968,11 @@ void GxFifoProcessor::decode_draw_vertices(uint8_t vat, uint16_t vtx_count,
             }
         }
 
-        // Normal (skip decoding completely if lighting is disabled!)
+        // Normal (skip decoding completely if neither lighting nor texgen needs normals!)
         float nx = 0.0f, ny = 0.0f, nz = 1.0f;
         bool has_nrm = false;
         if (nrm_attr == 1u) {
-            if (need_nrm) {
+            if (decode_nrm) {
                 size_t adv = 0, off = pos;
                 nx = read_comp(vtx_data + off, nrm_fmt, nrm_shft, adv); off += adv;
                 ny = read_comp(vtx_data + off, nrm_fmt, nrm_shft, adv); off += adv;
@@ -875,7 +981,7 @@ void GxFifoProcessor::decode_draw_vertices(uint8_t vat, uint16_t vtx_count,
             }
             pos += nrm_skip_direct;
         } else if (nrm_attr >= 2u) {
-            if (need_nrm) {
+            if (decode_nrm) {
                 const uint32_t idx = (nrm_attr == 2u) ? vtx_data[pos] : be16(vtx_data + pos);
                 if (const uint8_t* p = mem_.translate_range(nrm_va + idx * nrm_stride, nrm_elem_bytes)) {
                     size_t adv = 0, off = 0;
@@ -1030,19 +1136,70 @@ void GxFifoProcessor::decode_draw_vertices(uint8_t vat, uint16_t vtx_count,
         dv.b = col0[2];
         dv.a = col0[3];
         for (uint32_t t = 0; t < num_texgens; ++t) {
-            const uint32_t si = tc_src_idx[t];
-            const float ru = (si < max_active_tc) ? raw_u[si] : 0.0f;
-            const float rv = (si < max_active_tc) ? raw_v[si] : 0.0f;
-            const uint32_t midx = tc_midx[t];
-            if (midx >= 60u) {
-                dv.u[t] = ru;
-                dv.v[t] = rv;
+            const uint32_t sr = tc_src_row[t];
+            float in0 = 0.0f, in1 = 0.0f, in2 = 1.0f;
+            if (sr == 0u) {
+                // GX_TG_POS (used for projected shadow maps / world-space UVs)
+                in0 = px; in1 = py; in2 = pz;
+            } else if (sr == 1u) {
+                // GX_TG_NRM (sphere / environment mapping)
+                in0 = nx; in1 = ny; in2 = nz;
+            } else if (sr >= 5u && sr < 13u) {
+                const uint32_t si = sr - 5u;
+                in0 = (si < max_active_tc) ? raw_u[si] : 0.0f;
+                in1 = (si < max_active_tc) ? raw_v[si] : 0.0f;
+                in2 = (tc_input_form[t] != 0u) ? 0.0f : 1.0f;
             } else {
+                in0 = (t < max_active_tc) ? raw_u[t] : 0.0f;
+                in1 = (t < max_active_tc) ? raw_v[t] : 0.0f;
+                in2 = 1.0f;
+            }
+
+            const uint32_t midx = vtx_tmidx[t];
+            float sx = in0, sy = in1, sz = in2;
+            const bool is_stq = (tc_proj[t] != 0u);
+            if (midx < 60u) {
                 const size_t base = (static_cast<size_t>(midx) * 4u) & 0xFFu;
                 const float* m = &xf_pos_mtx_[base];
-                dv.u[t] = m[0] * ru + m[1] * rv + m[2] + m[3];
-                dv.v[t] = m[4] * ru + m[5] * rv + m[6] + m[7];
+                sx = m[0] * in0 + m[1] * in1 + m[2] * in2 + m[3];
+                sy = m[4] * in0 + m[5] * in1 + m[6] * in2 + m[7];
+                sz = (is_stq || xf_dual_tex_enable_) ? (m[8] * in0 + m[9] * in1 + m[10] * in2 + m[11]) : 1.0f;
             }
+
+            if (xf_dual_tex_enable_) {
+                const uint32_t dinfo = xf_dual_info_[t];
+                if ((dinfo & 0x100u) != 0u) {
+                    const float len2 = sx * sx + sy * sy + sz * sz;
+                    if (len2 > 1e-12f) {
+                        const float inv = 1.0f / std::sqrt(len2);
+                        sx *= inv; sy *= inv; sz *= inv;
+                    }
+                }
+                const uint32_t didx = dinfo & 0x3Fu;
+                if (didx < 61u) {
+                    const size_t dbase = (static_cast<size_t>(didx) * 4u) & 0xFFu;
+                    const float* dm = &xf_dual_mtx_[dbase];
+                    const float ds = dm[0] * sx + dm[1] * sy + dm[2] * sz + dm[3];
+                    const float dt = dm[4] * sx + dm[5] * sy + dm[6] * sz + dm[7];
+                    const float dq = dm[8] * sx + dm[9] * sy + dm[10] * sz + dm[11];
+                    if (std::fabs(dq) > 1e-6f) {
+                        sx = ds / dq;
+                        sy = dt / dq;
+                    } else {
+                        sx = ds;
+                        sy = dt;
+                    }
+                } else if (is_stq && std::fabs(sz) > 1e-6f) {
+                    sx /= sz;
+                    sy /= sz;
+                }
+            } else if (is_stq && std::fabs(sz) > 1e-6f) {
+                sx /= sz;
+                sy /= sz;
+            }
+
+            dv.u[t] = sx;
+            dv.v[t] = sy;
         }
         scratch_verts_.push_back(dv);
     }
@@ -1195,10 +1352,19 @@ void GxFifoProcessor::build_and_push_draw_call(uint32_t first_vert, uint32_t add
     std::memcpy(dc.tev_reg, tev_reg_, sizeof(dc.tev_reg));
     std::memcpy(dc.konst_reg, konst_reg_, sizeof(dc.konst_reg));
 
+    // Extract 4 TEV swap tables from BP 0xF6..0xFD bits 0..3
+    for (uint32_t t = 0; t < 4u; ++t) {
+        const uint32_t lo = bp_regs_[0xF6u + t * 2u] & 0xFu; // R(bits 0..1), G(bits 2..3)
+        const uint32_t hi = bp_regs_[0xF7u + t * 2u] & 0xFu; // B(bits 0..1), A(bits 2..3)
+        dc.swap_tables[t] = static_cast<uint8_t>(lo | (hi << 4u));
+    }
+
     for (uint32_t s = 0; s < num_stages; ++s) {
         auto& stg = dc.tev_stages[s];
         stg.color_env = bp_regs_[0xC0u + s * 2u];
         stg.alpha_env = bp_regs_[0xC1u + s * 2u];
+        stg.ras_swap = static_cast<uint8_t>(stg.alpha_env & 3u);
+        stg.tex_swap = static_cast<uint8_t>((stg.alpha_env >> 2u) & 3u);
         const uint32_t tref = bp_regs_[0x28u + (s >> 1u)];
         const uint32_t tshift = (s & 1u) ? 12u : 0u;
         stg.tex_map = static_cast<uint8_t>((tref >> (tshift + 0u)) & 7u);
@@ -1221,17 +1387,20 @@ void GxFifoProcessor::build_and_push_draw_call(uint32_t first_vert, uint32_t add
                 const uint32_t tlut_off = (ts.tlut & 0x3FFu) << 9u;
                 const uint8_t tlut_fmt = static_cast<uint8_t>((ts.tlut >> 10u) & 3u);
                 const bool paletted = (tfmt >= 8u && tfmt <= 10u);
+                const uint32_t thash = paletted ? hash_tlut_slice(tfmt, tlut_off, tlut_fmt) : 0u;
                 const TextureKey key{
                     taddr, tw, th, tfmt,
                     paletted ? tlut_fmt : uint8_t{0},
                     paletted ? tlut_off : 0u,
-                    paletted ? hash_tlut_slice(tfmt, tlut_off, tlut_fmt) : 0u,
+                    thash,
                 };
+                const uint32_t dhash = hash_texture_ram(taddr, tw, th, tfmt, thash);
                 dc.tex_bound[stg.tex_map] = true;
                 dc.tex_keys[stg.tex_map] = key;
+                dc.tex_data_hash[stg.tex_map] = dhash;
                 dc.tex_wrap_s[stg.tex_map] = static_cast<uint8_t>(ts.mode0 & 3u);
                 dc.tex_wrap_t[stg.tex_map] = static_cast<uint8_t>((ts.mode0 >> 2u) & 3u);
-                (void)get_or_decode_texture(key);
+                (void)get_or_decode_texture(key, dhash);
             }
         }
     }

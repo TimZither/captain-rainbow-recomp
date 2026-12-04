@@ -20,8 +20,8 @@ struct DrawVertex {
     float g = 1.0f;
     float b = 1.0f;
     float a = 1.0f;
-    float u[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-    float v[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    float u[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    float v[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
 };
 
 struct TextureKey {
@@ -53,6 +53,7 @@ struct TextureKeyHash {
 struct DecodedTexture {
     uint16_t width = 0;
     uint16_t height = 0;
+    uint32_t data_hash = 0;
     std::vector<uint8_t> rgba8; // width * height * 4
 };
 
@@ -65,6 +66,8 @@ struct TevStage {
     uint8_t ras_chan = 0;
     uint8_t kcolor_sel = 0;
     uint8_t kalpha_sel = 0;
+    uint8_t ras_swap = 0;
+    uint8_t tex_swap = 0;
 };
 
 // Well-known TEV stage environment patterns shared by Metal & software fast paths
@@ -81,11 +84,14 @@ struct DrawCall {
     // Multi-texture slots (0..7)
     std::array<bool, 8> tex_bound = {};
     std::array<TextureKey, 8> tex_keys = {};
+    std::array<uint32_t, 8> tex_data_hash = {};
     std::array<uint8_t, 8> tex_wrap_s = {};
     std::array<uint8_t, 8> tex_wrap_t = {};
     // Full GX TEV pipeline state
     uint8_t num_tev_stages = 1;
     std::array<TevStage, 16> tev_stages = {};
+    // 4 TEV swap tables (each 4 channel indices 0..3 packed into 8 bits: r | g<<2 | b<<4 | a<<6)
+    std::array<uint8_t, 4> swap_tables = {0xE4u, 0xE4u, 0xE4u, 0xE4u};
     float tev_reg[4][4] = {
         {0.0f, 0.0f, 0.0f, 0.0f},
         {0.0f, 0.0f, 0.0f, 0.0f},
@@ -139,12 +145,18 @@ struct EfbCopyOp {
     uint32_t dst_va = 0;
     uint32_t dst_w = 0;
     uint32_t dst_h = 0;
+    uint8_t copy_fmt = 0;
+    bool is_depth_copy = false;
     bool clear_after = false;
     float clear_color[4] = {0.0f, 0.0f, 0.0f, 1.0f};
 };
 
 struct FramePacket {
     uint32_t frame_index = 0;
+    uint32_t disp_src_x = 0;
+    uint32_t disp_src_y = 0;
+    uint32_t disp_src_w = 640;
+    uint32_t disp_src_h = 480;
     float clear_color[4] = {0.0f, 0.0f, 0.0f, 1.0f};
     std::vector<DrawVertex> vertices;
     std::vector<DrawCall> draws;
@@ -177,12 +189,19 @@ public:
     // Flush current accumulated draw calls as a frame (e.g. on EFB copy or VIWaitForRetrace).
     void present_frame();
 
-    [[nodiscard]] const DecodedTexture* get_or_decode_texture(const TextureKey& key) const;
+    [[nodiscard]] const DecodedTexture* get_or_decode_texture(const TextureKey& key, uint32_t data_hash = 0u) const;
+
+    // Notify GX that guest RAM at [addr] was dynamically updated (e.g., OSFont dynamic glyph write).
+    void notify_dynamic_tex_write(uint32_t addr) noexcept {
+        ++dynamic_tex_gen_[addr];
+        draw_state_dirty_ = true;
+    }
 
     [[nodiscard]] uint64_t total_wg_bytes() const noexcept { return total_wg_bytes_; }
     [[nodiscard]] uint64_t total_draw_calls() const noexcept { return total_draw_calls_; }
     [[nodiscard]] uint64_t total_triangles() const noexcept { return total_triangles_; }
     [[nodiscard]] uint32_t efb_copy_count() const noexcept { return efb_copy_count_; }
+    [[nodiscard]] uint32_t tex_inval_count() const noexcept { return tex_inval_count_; }
 
 private:
     void process_stream(const uint8_t* buf, size_t len, bool is_dl);
@@ -197,6 +216,8 @@ private:
     uint32_t assemble_primitives(uint8_t prim, uint8_t cull_mode, uint32_t first_vert);
     void build_and_push_draw_call(uint32_t first_vert, uint32_t added, uint8_t cull_mode, uint32_t genmode);
     [[nodiscard]] uint32_t hash_tlut_slice(uint8_t format, uint32_t tlut_off, uint8_t tlut_fmt) const noexcept;
+    [[nodiscard]] uint32_t hash_texture_ram(uint32_t guest_addr, uint16_t width, uint16_t height,
+                                            uint8_t format, uint32_t tlut_hash) const noexcept;
 
     [[nodiscard]] size_t vertex_byte_size(uint8_t vat) const noexcept;
 
@@ -218,11 +239,13 @@ private:
     uint32_t array_base_[16] = {};
     uint32_t array_stride_[16] = {};
     uint32_t matindex_a_ = 0;
+    uint32_t matindex_b_ = 0;
 
     // XF state (padded by 12/9 floats mirroring head elements for branchless hardware wrap-around)
     std::array<float, 268> xf_pos_mtx_ = {};
     std::array<float, 105> xf_nrm_mtx_ = {};
     std::array<float, 256> xf_dual_mtx_ = {};
+    bool xf_dual_tex_enable_ = false;
     float xf_proj_[6] = {1.0f, 0.0f, 1.0f, 0.0f, -1.0f, 0.0f};
     uint32_t xf_proj_type_ = 1; // 0=persp, 1=ortho
     float xf_vp_[6] = {320.0f, -240.0f, 16777215.0f, 662.0f, 582.0f, 16777215.0f};
@@ -272,10 +295,12 @@ private:
     FramePacket current_frame_;
     uint32_t frame_counter_ = 0;
     uint32_t efb_copy_count_ = 0;
+    uint32_t tex_inval_count_ = 0;
     uint64_t total_wg_bytes_ = 0;
     uint64_t total_draw_calls_ = 0;
     uint64_t total_triangles_ = 0;
 
+    std::unordered_map<uint32_t, uint32_t> dynamic_tex_gen_;
     mutable std::unordered_map<TextureKey, DecodedTexture, TextureKeyHash> tex_cache_;
 };
 

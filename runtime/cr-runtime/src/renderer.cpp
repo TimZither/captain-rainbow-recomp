@@ -220,6 +220,17 @@ inline void blend_factor_rgb(uint8_t f, bool is_src, const float s[4], const flo
     }
 }
 
+inline void apply_swap_sw(const float in[4], uint8_t sw, float out[4]) noexcept {
+    if (sw == 0xE4u) {
+        out[0] = in[0]; out[1] = in[1]; out[2] = in[2]; out[3] = in[3];
+        return;
+    }
+    out[0] = in[sw & 3u];
+    out[1] = in[(sw >> 2u) & 3u];
+    out[2] = in[(sw >> 4u) & 3u];
+    out[3] = in[(sw >> 6u) & 3u];
+}
+
 inline void eval_tev_general(const gx::DrawCall& dc,
                              const gx::DecodedTexture* const texs[8],
                              const gx::DrawVertex& v0,
@@ -240,13 +251,18 @@ inline void eval_tev_general(const gx::DrawCall& dc,
         const auto& stg = dc.tev_stages[s];
         float texc[4] = {1.0f, 1.0f, 1.0f, 1.0f};
         if (stg.tex_enable && texs[stg.tex_map]) {
-            const uint8_t tc = (stg.tex_coord < 4u) ? stg.tex_coord : 0u;
+            const uint8_t tc = stg.tex_coord & 7u;
             const float u = (w0 * v0.u[tc] * invw0 + w1 * v1.u[tc] * invw1 + w2 * v2.u[tc] * invw2) * w_corr;
             const float v = (w0 * v0.v[tc] * invw0 + w1 * v1.v[tc] * invw1 + w2 * v2.v[tc] * invw2) * w_corr;
-            sample_tex_fast(*texs[stg.tex_map], u, v, dc.tex_wrap_s[stg.tex_map], dc.tex_wrap_t[stg.tex_map], texc);
+            float raw_tex[4];
+            sample_tex_fast(*texs[stg.tex_map], u, v, dc.tex_wrap_s[stg.tex_map], dc.tex_wrap_t[stg.tex_map], raw_tex);
+            apply_swap_sw(raw_tex, dc.swap_tables[stg.tex_swap & 3u], texc);
         }
-        static constexpr float zero_ras[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-        const float* ras_in = (stg.ras_chan == 7u) ? zero_ras : rasc;
+        float ras_buf[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        if (stg.ras_chan != 7u) {
+            apply_swap_sw(rasc, dc.swap_tables[stg.ras_swap & 3u], ras_buf);
+        }
+        const float* ras_in = ras_buf;
 
         float kc[3];
         get_konst_color(stg.kcolor_sel, dc.konst_reg, kc);
@@ -440,7 +456,7 @@ inline gx::DrawVertex lerp_vertex(const gx::DrawVertex& a, const gx::DrawVertex&
     o.g = a.g + (b.g - a.g) * t;
     o.b = a.b + (b.b - a.b) * t;
     o.a = a.a + (b.a - a.a) * t;
-    for (int k = 0; k < 4; ++k) {
+    for (int k = 0; k < 8; ++k) {
         o.u[k] = a.u[k] + (b.u[k] - a.u[k]) * t;
         o.v[k] = a.v[k] + (b.v[k] - a.v[k]) * t;
     }
@@ -477,6 +493,9 @@ inline int clip_tri_near(const gx::DrawVertex& v0, const gx::DrawVertex& v1, con
 }
 
 inline TevFastPath classify_tev(const gx::DrawCall& dc, const gx::DecodedTexture* const texs[8]) noexcept {
+    if (dc.swap_tables[0] != 0xE4u) {
+        return TevFastPath::General;
+    }
     const auto& s0 = dc.tev_stages[0];
     if (dc.num_tev_stages == 1u) {
         if (!s0.tex_enable && s0.color_env == gx::kTevColorPassRas && s0.alpha_env == gx::kTevAlphaPassRas && s0.ras_chan != 7u) {
@@ -722,6 +741,10 @@ void GxRenderer::capture_software_efb(const gx::EfbCopyOp& op) {
     tex.width = static_cast<uint16_t>(op.dst_w);
     tex.height = static_cast<uint16_t>(op.dst_h);
     tex.rgba8.resize(static_cast<size_t>(op.dst_w) * op.dst_h * 4u);
+    if (op.is_depth_copy) {
+        std::fill(tex.rgba8.begin(), tex.rgba8.end(), 0u);
+        return;
+    }
 
     const uint32_t sx0 = std::min<uint32_t>(op.src_x * cfg_.render_scale, fb_w_ - 1u);
     const uint32_t sy0 = std::min<uint32_t>(op.src_y * cfg_.render_scale, fb_h_ - 1u);
@@ -776,7 +799,7 @@ void GxRenderer::rasterize_draw(const gx::DrawVertex* verts,
     const TevFastPath fast_tev = classify_tev(dc, texs);
     const auto& s0 = dc.tev_stages[0];
     const gx::DecodedTexture* fast_tex0 = (s0.tex_enable) ? texs[s0.tex_map] : nullptr;
-    const uint8_t fast_tc0 = (s0.tex_coord < 4u) ? s0.tex_coord : 0u;
+    const uint8_t fast_tc0 = s0.tex_coord & 7u;
     const uint8_t fast_ws0 = dc.tex_wrap_s[s0.tex_map];
     const uint8_t fast_wt0 = dc.tex_wrap_t[s0.tex_map];
     float nw4r_k[3] = {0.0f, 0.0f, 0.0f};
@@ -1049,7 +1072,7 @@ bool GxRenderer::render_and_present(const gx::FramePacket& frame, const gx::GxFi
                     eit->second.width == key.width && eit->second.height == key.height) {
                     cur_draw_texs_[di][t] = &eit->second;
                 } else {
-                    cur_draw_texs_[di][t] = gx.get_or_decode_texture(key);
+                    cur_draw_texs_[di][t] = gx.get_or_decode_texture(key, dc.tex_data_hash[t]);
                 }
             }
         }
@@ -1088,11 +1111,16 @@ bool GxRenderer::render_and_present(const gx::FramePacket& frame, const gx::GxFi
         int out_w = static_cast<int>(fb_w_);
         int out_h = static_cast<int>(fb_h_);
         SDL_GetCurrentRenderOutputSize(sdl_renderer_, &out_w, &out_h);
+        SDL_FRect src_rect{};
+        src_rect.x = static_cast<float>(std::min<uint32_t>(frame.disp_src_x * cfg_.render_scale, fb_w_ - 1u));
+        src_rect.y = static_cast<float>(std::min<uint32_t>(frame.disp_src_y * cfg_.render_scale, fb_h_ - 1u));
+        src_rect.w = static_cast<float>(std::min<uint32_t>(std::max<uint32_t>(1u, frame.disp_src_w * cfg_.render_scale), fb_w_ - static_cast<uint32_t>(src_rect.x)));
+        src_rect.h = static_cast<float>(std::min<uint32_t>(std::max<uint32_t>(1u, frame.disp_src_h * cfg_.render_scale), fb_h_ - static_cast<uint32_t>(src_rect.y)));
         SDL_FRect dst_rect{};
         const float target_aspect = cfg_.widescreen ? (16.0f / 9.0f) : (4.0f / 3.0f);
         compute_present_rect(static_cast<float>(out_w), static_cast<float>(out_h), target_aspect,
                              dst_rect.x, dst_rect.y, dst_rect.w, dst_rect.h);
-        SDL_RenderTexture(sdl_renderer_, sdl_texture_, nullptr, &dst_rect);
+        SDL_RenderTexture(sdl_renderer_, sdl_texture_, &src_rect, &dst_rect);
         SDL_RenderPresent(sdl_renderer_);
     }
 

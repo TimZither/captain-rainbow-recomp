@@ -1,8 +1,10 @@
 #version 450
 
 layout(location = 0) in vec4 v_col;
-layout(location = 1) in vec4 v_uv_u;
-layout(location = 2) in vec4 v_uv_v;
+layout(location = 1) in vec4 v_uv_u0;
+layout(location = 2) in vec4 v_uv_u1;
+layout(location = 3) in vec4 v_uv_v0;
+layout(location = 4) in vec4 v_uv_v1;
 
 layout(location = 0) out vec4 out_color;
 
@@ -22,12 +24,24 @@ struct TevStage {
 
 layout(std140, set = 3, binding = 0) uniform TevUniforms {
     uvec4 header;       // x=num_stages, y=alpha_cmp, z=tex_bound_mask, w=fog_mode
+    uvec4 swap_tables;  // packed 8-bit swap tables [0..3]
     vec4 fog_params;    // x=fog_a, y=fog_b_mag, z=fog_b_scale, w=fog_c
     vec4 fog_color;     // rgb=fog_color
     vec4 tev_reg[4];
     vec4 konst_reg[4];
     TevStage stages[16];
 } u;
+
+vec2 get_uv(uint tc) {
+    uint i = tc & 7u;
+    return (i < 4u) ? vec2(v_uv_u0[i], v_uv_v0[i]) : vec2(v_uv_u1[i - 4u], v_uv_v1[i - 4u]);
+}
+
+vec4 apply_swap(vec4 c, uint tbl_idx) {
+    uint sw = u.swap_tables[tbl_idx & 3u];
+    if (sw == 0xE4u) return c;
+    return vec4(c[sw & 3u], c[(sw >> 2u) & 3u], c[(sw >> 4u) & 3u], c[(sw >> 6u) & 3u]);
+}
 
 vec3 get_konst_color(uint sel) {
     if (sel <= 7u) {
@@ -126,28 +140,27 @@ void main() {
     TevStage s0 = u.stages[0];
 
     // Fast path 1: 1-stage modulate (TEX0 * RASC)
-    if (num_stages == 1u && s0.a.x == 0x08F8AFu && s0.a.y == 0x08F2F0u &&
+    if (num_stages == 1u && s0.a.x == 0x08F8AFu && s0.a.y == 0x08F2F0u && u.swap_tables.x == 0xE4u &&
         s0.b.y != 7u && (s0.b.x == 0u || s0.a.z == 0u)) {
-        uint tc = (s0.a.w < 4u) ? s0.a.w : 0u;
         vec4 texc = (s0.b.x != 0u && ((tex_bound_mask & 1u) != 0u))
-                        ? texture(tex0, vec2(v_uv_u[tc], v_uv_v[tc]))
+                        ? texture(tex0, get_uv(s0.a.w))
                         : vec4(1.0);
         out_col = clamp(texc * v_col, 0.0, 1.0);
     }
     // Fast path 2: 2-stage NW4R::g3d (s0=TEX0*RASC, s1=KONST + CPREV*C1)
-    else if (num_stages == 2u && s0.a.x == 0x08F8AFu && s0.a.y == 0x08F2F0u &&
+    else if (num_stages == 2u && s0.a.x == 0x08F8AFu && s0.a.y == 0x08F2F0u && u.swap_tables.x == 0xE4u &&
              s0.b.y != 7u && (s0.b.x == 0u || s0.a.z == 0u) &&
              u.stages[1].b.x == 0u && u.stages[1].a.x == 0x08F40Eu && u.stages[1].a.y == 0x08FF80u) {
-        uint tc = (s0.a.w < 4u) ? s0.a.w : 0u;
         vec4 texc = (s0.b.x != 0u && ((tex_bound_mask & 1u) != 0u))
-                        ? texture(tex0, vec2(v_uv_u[tc], v_uv_v[tc]))
+                        ? texture(tex0, get_uv(s0.a.w))
                         : vec4(1.0);
         vec4 p = clamp(texc * v_col, 0.0, 1.0);
         vec3 kc = get_konst_color(u.stages[1].b.z);
         out_col = vec4(clamp(kc + p.rgb * u.tev_reg[2].rgb, 0.0, 1.0), p.a);
     }
     // Fast path 3: 1-stage pass color (RASC)
-    else if (num_stages == 1u && s0.b.x == 0u && s0.a.x == 0x08FFFAu && s0.a.y == 0x08FFD0u && s0.b.y != 7u) {
+    else if (num_stages == 1u && s0.b.x == 0u && s0.a.x == 0x08FFFAu && s0.a.y == 0x08FFD0u &&
+             u.swap_tables.x == 0xE4u && s0.b.y != 7u) {
         out_col = clamp(v_col, 0.0, 1.0);
     }
     // General full 16-stage Wii GX TEV evaluator
@@ -163,12 +176,12 @@ void main() {
 
         for (uint s = 0u; s < num_stages; ++s) {
             TevStage stg = u.stages[s];
+            uint ae = stg.a.y;
             vec4 texc = vec4(1.0);
             if (stg.b.x != 0u && ((tex_bound_mask & (1u << stg.a.z)) != 0u)) {
-                uint tc = (stg.a.w < 4u) ? stg.a.w : 0u;
-                texc = sample_slot(stg.a.z, vec2(v_uv_u[tc], v_uv_v[tc]));
+                texc = apply_swap(sample_slot(stg.a.z, get_uv(stg.a.w)), (ae >> 2u) & 3u);
             }
-            vec4 rasc = (stg.b.y == 7u) ? vec4(0.0) : v_col;
+            vec4 rasc = (stg.b.y == 7u) ? vec4(0.0) : apply_swap(v_col, ae & 3u);
             vec3 kc = get_konst_color(stg.b.z);
             float ka = get_konst_alpha(stg.b.w);
 
@@ -203,7 +216,6 @@ void main() {
             }
             if (cclamp) out_rgb = clamp(out_rgb, 0.0, 1.0);
 
-            uint ae = stg.a.y;
             float aa = get_tev_alpha_in((ae >> 13u) & 7u, reg, texc, rasc, ka);
             float ab = get_tev_alpha_in((ae >> 10u) & 7u, reg, texc, rasc, ka);
             float ac = get_tev_alpha_in((ae >> 7u)  & 7u, reg, texc, rasc, ka);
