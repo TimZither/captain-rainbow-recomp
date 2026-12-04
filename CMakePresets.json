@@ -58,9 +58,13 @@
     },
     {
       "name": "windows-msvc",
-      "displayName": "Windows MSVC (Visual Studio / Ninja)",
+      "displayName": "Windows MSVC (Ninja, Release)",
       "generator": "Ninja",
       "binaryDir": "${sourceDir}/build/windows-msvc",
+      "architecture": {
+        "value": "x64",
+        "strategy": "external"
+      },
       "condition": {
         "type": "equals",
         "lhs": "${hostSystemName}",
@@ -68,6 +72,22 @@
       },
       "cacheVariables": {
         "CMAKE_BUILD_TYPE": "Release"
+      }
+    },
+    {
+      "name": "windows-clang",
+      "displayName": "Windows Clang/MinGW (WinLibs + Ninja, Release)",
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build/windows-clang",
+      "condition": {
+        "type": "equals",
+        "lhs": "${hostSystemName}",
+        "rhs": "Windows"
+      },
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release",
+        "CMAKE_C_COMPILER": "clang",
+        "CMAKE_CXX_COMPILER": "clang++"
       }
     }
   ],
@@ -77,12 +97,23 @@
     { "name": "release", "configurePreset": "release" },
     { "name": "macos",   "configurePreset": "macos" },
     { "name": "linux",   "configurePreset": "linux" },
-    { "name": "windows-msvc", "configurePreset": "windows-msvc" }
+    { "name": "windows-msvc",  "configurePreset": "windows-msvc" },
+    { "name": "windows-clang", "configurePreset": "windows-clang" }
   ],
   "testPresets": [
     {
       "name": "default",
       "configurePreset": "default",
+      "output": { "outputOnFailure": true }
+    },
+    {
+      "name": "windows-msvc",
+      "configurePreset": "windows-msvc",
+      "output": { "outputOnFailure": true }
+    },
+    {
+      "name": "windows-clang",
+      "configurePreset": "windows-clang",
       "output": { "outputOnFailure": true }
     }
   ]

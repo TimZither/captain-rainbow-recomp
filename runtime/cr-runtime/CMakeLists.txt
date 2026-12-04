@@ -51,8 +51,10 @@ target_link_libraries(cr-runtime
         Threads::Threads
 )
 
-if(MSVC)
+if(WIN32)
     target_compile_definitions(cr-runtime PUBLIC NOMINMAX WIN32_LEAN_AND_MEAN _CRT_SECURE_NO_WARNINGS)
+endif()
+if(MSVC)
     target_compile_options(cr-runtime PUBLIC /utf-8)
 endif()
 

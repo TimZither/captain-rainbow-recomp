@@ -27,24 +27,34 @@ It takes a **legally acquired, user-extracted decrypted Wii `DATA/` dump** (vani
 ## Prerequisites
 
 ### 1. Extract Your Legally Acquired Disc (`DATA/` folder)
-Using Dolphin Emulator (or CleanRip + WIT):
-1. Right-click **Captain Rainbow** (`R7CJ01`) in Dolphin → **Properties** → **Filesystem** tab.
-2. Right-click **Disc** (or Partition 1 / `DATA`) → **Extract Entire Disc...**
-3. Ensure the extracted `DATA/` folder contains:
-   ```
-   DATA/
-     sys/boot.bin
-     sys/bi2.bin
-     sys/fst.bin
-     sys/main.dol
-     files/...
-   ```
+Using Dolphin Emulator (GUI or `DolphinTool` CLI):
+- **Dolphin GUI:**
+  1. Right-click **Captain Rainbow** (`R7CJ01`) in Dolphin → **Properties** → **Filesystem** tab.
+  2. Right-click **Disc** (or Partition 1 / `DATA`) → **Extract Entire Disc...**
+- **DolphinTool CLI (fast one-liner):**
+  ```powershell
+  DolphinTool.exe extract -i "Captain Rainbow.iso" -o .\extracted -g
+  ```
+- Ensure the extracted `DATA/` folder contains:
+  ```
+  DATA/
+    sys/boot.bin
+    sys/bi2.bin
+    sys/fst.bin
+    sys/main.dol
+    files/...
+  ```
 
 ### 2. Build Tools
 - **CMake 3.24+**, **Ninja** (recommended), and a **C++20 compiler**:
   - **macOS:** `xcode-select --install && brew install cmake ninja sdl3`
   - **Linux (Ubuntu/Debian):** `sudo apt install build-essential cmake ninja-build git libsdl3-dev` *(if `libsdl3-dev` is unavailable on your distro, CMake automatically fetches SDL3 via `FetchContent`)*
-  - **Windows:** Visual Studio 2022 (Desktop development with C++) + CMake + Ninja (`winget install Kitware.CMake Ninja-build.Ninja`). SDL3 is fetched automatically via `FetchContent` if not installed.
+  - **Windows (Option A — WinLibs Clang/MinGW, no admin required):**
+    ```powershell
+    winget install BrechtSanders.WinLibs.POSIX.UCRT.LLVM
+    ```
+    Includes Clang/LLD, GCC, CMake, and Ninja in one portable install; produces a standalone `cr-player.exe` with statically linked runtimes. Use `cmake --preset windows-clang` (or `default`).
+  - **Windows (Option B — Visual Studio):** Visual Studio 2022+ (Desktop development with C++) + CMake + Ninja (`winget install Kitware.CMake Ninja-build.Ninja`) from a Developer PowerShell / Command Prompt. SDL3 is fetched automatically via `FetchContent` if not installed.
 
 ---
 
@@ -52,9 +62,15 @@ Using Dolphin Emulator (or CleanRip + WIT):
 
 ### Step 1: Build the Toolchain (`cr-recomp` & `cr-builder`)
 ```bash
+# macOS / Linux / Windows (Developer Prompt or MinGW shell)
 cmake --preset default
 cmake --build --preset default
 ctest --preset default
+
+# Windows with WinLibs Clang/MinGW
+cmake --preset windows-clang
+cmake --build --preset windows-clang
+ctest --preset windows-clang
 ```
 
 ### Step 2: Import Your `DATA/` Dump & Compile the Native Game
@@ -63,10 +79,11 @@ ctest --preset default
 ./build/default/tools/cr-builder/cr-builder \
   --data /path/to/extracted/DATA \
   --out ./out/captain-rainbow
-
-# Windows (Developer Command Prompt / PowerShell)
-.\build\default\tools\cr-builder\cr-builder.exe ^
-  --data C:\path\to\extracted\DATA ^
+```
+```powershell
+# Windows (PowerShell)
+.\build\windows-clang\tools\cr-builder\cr-builder.exe `
+  --data .\extracted\DATA `
   --out .\out\captain-rainbow
 ```
 

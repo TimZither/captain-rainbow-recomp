@@ -11,16 +11,46 @@
 #include <thread>
 #include <vector>
 
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
+
 namespace fs = std::filesystem;
 
 namespace {
 
 std::string quote_arg(const std::string& s) {
 #ifdef _WIN32
+    // Standard Windows CommandLineToArgvW escaping rules
+    const bool needs_quotes = s.empty() || s.find_first_of(" \t\n\v\"") != std::string::npos;
+    if (!needs_quotes) {
+        return s;
+    }
     std::string out = "\"";
+    size_t backslashes = 0;
     for (char c : s) {
-        if (c == '"') out += "\\\"";
-        else out.push_back(c);
+        if (c == '\\') {
+            ++backslashes;
+        } else if (c == '"') {
+            out.append(backslashes * 2u + 1u, '\\');
+            out.push_back('"');
+            backslashes = 0;
+        } else {
+            if (backslashes > 0) {
+                out.append(backslashes, '\\');
+                backslashes = 0;
+            }
+            out.push_back(c);
+        }
+    }
+    if (backslashes > 0) {
+        out.append(backslashes * 2u, '\\');
     }
     out.push_back('"');
     return out;
@@ -36,6 +66,7 @@ std::string quote_arg(const std::string& s) {
 }
 
 int run_cmd(const std::vector<std::string>& args) {
+    if (args.empty()) return 1;
     std::ostringstream oss;
     for (size_t i = 0; i < args.size(); ++i) {
         if (i > 0) oss << ' ';
@@ -44,7 +75,26 @@ int run_cmd(const std::vector<std::string>& args) {
     const std::string cmd = oss.str();
     std::printf("[cr-builder] $ %s\n", cmd.c_str());
     std::fflush(stdout);
+#ifdef _WIN32
+    STARTUPINFOA si{};
+    si.cb = sizeof(si);
+    PROCESS_INFORMATION pi{};
+    std::string mutable_cmd = cmd;
+    if (!CreateProcessA(nullptr, mutable_cmd.data(), nullptr, nullptr, TRUE, 0, nullptr, nullptr, &si, &pi)) {
+        const DWORD err = GetLastError();
+        std::cerr << "[cr-builder] Error: CreateProcessA failed for '" << args[0]
+                  << "' (Win32 error " << err << ")\n";
+        return 1;
+    }
+    WaitForSingleObject(pi.hProcess, INFINITE);
+    DWORD exit_code = 1;
+    GetExitCodeProcess(pi.hProcess, &exit_code);
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+    return static_cast<int>(exit_code);
+#else
     return std::system(cmd.c_str());
+#endif
 }
 
 void print_usage(const char* argv0) {
@@ -58,7 +108,10 @@ void print_usage(const char* argv0) {
         << "  --out <dir>          Output directory for generated sources, build tree, and dist/ package\n"
         << "  --build-type <type>  CMake build type: Release (default), RelWithDebInfo, Debug\n"
         << "  --generator <gen>    CMake generator override (default: Ninja if available)\n"
-        << "  --jobs <N>           Parallel compile jobs (default: hardware concurrency)\n"
+        << "  --cc <path>          Explicit C compiler path for CMake\n"
+        << "  --cxx <path>         Explicit C++ compiler path for CMake\n"
+        << "  --sdl3-src <dir>     Pre-fetched SDL3 source directory (skips FetchContent download)\n"
+        << "  --jobs <N>           Parallel compile jobs (default: up to 12)\n"
         << "  --scale <1..4>       Default internal render scale in launcher (default: 2 = 1280x960)\n"
         << "  --recomp <path>      Explicit path to cr-recomp executable\n"
         << "  --source <dir>       Explicit path to captain-rainbow-recomp source root\n"
@@ -104,12 +157,54 @@ fs::path find_recomp_binary(const fs::path& argv0, const fs::path& explicit_path
     return {};
 }
 
-bool has_ninja_in_path() {
-#ifdef _WIN32
-    return std::system("where ninja >nul 2>nul") == 0;
-#else
-    return std::system("command -v ninja >/dev/null 2>&1") == 0;
+fs::path find_cached_sdl3_src(const fs::path& argv0, const fs::path& explicit_path) {
+    std::error_code ec;
+    if (!explicit_path.empty() && fs::exists(explicit_path / "CMakeLists.txt", ec)) {
+        return fs::canonical(explicit_path, ec);
+    }
+    std::vector<fs::path> candidates;
+#ifdef CR_DEFAULT_BUILD_DIR
+    candidates.push_back(fs::path(CR_DEFAULT_BUILD_DIR) / "_deps" / "sdl3-src");
 #endif
+    const fs::path self_dir = fs::weakly_canonical(argv0, ec).parent_path();
+    if (!self_dir.empty()) {
+        candidates.push_back(self_dir.parent_path().parent_path() / "_deps" / "sdl3-src");
+        candidates.push_back(self_dir.parent_path().parent_path().parent_path() / "_deps" / "sdl3-src");
+    }
+    for (const auto& c : candidates) {
+        if (fs::exists(c / "CMakeLists.txt", ec)) {
+            return fs::canonical(c, ec);
+        }
+    }
+    return {};
+}
+
+bool has_exe_in_path(const char* name) {
+#ifdef _WIN32
+    return SearchPathA(nullptr, name, ".exe", 0, nullptr, nullptr) != 0;
+#else
+    std::string check = std::string("command -v ") + name + " >/dev/null 2>&1";
+    return std::system(check.c_str()) == 0;
+#endif
+}
+
+bool has_ninja_in_path() {
+    return has_exe_in_path("ninja");
+}
+
+bool has_cli_cxx_compiler(const fs::path& explicit_cxx) {
+    std::error_code ec;
+    if (!explicit_cxx.empty() && fs::exists(explicit_cxx, ec)) {
+        return true;
+    }
+    if (const char* env_cxx = std::getenv("CXX"); env_cxx && env_cxx[0] != '\0') {
+        return true;
+    }
+    return has_exe_in_path("clang++") || has_exe_in_path("g++") || has_exe_in_path("cl");
+}
+
+bool is_visual_studio_generator(const std::string& gen) {
+    return gen.rfind("Visual Studio", 0) == 0;
 }
 
 } // namespace
@@ -119,12 +214,25 @@ int main(int argc, char** argv) {
     fs::path out_dir;
     fs::path recomp_bin;
     fs::path source_dir;
+    fs::path sdl3_src_dir;
+    fs::path c_compiler;
+    fs::path cxx_compiler;
 #ifdef CR_DEFAULT_SOURCE_DIR
     source_dir = CR_DEFAULT_SOURCE_DIR;
 #endif
+#ifdef CR_DEFAULT_C_COMPILER
+    if (!std::getenv("CC") && fs::exists(CR_DEFAULT_C_COMPILER)) {
+        c_compiler = CR_DEFAULT_C_COMPILER;
+    }
+#endif
+#ifdef CR_DEFAULT_CXX_COMPILER
+    if (!std::getenv("CXX") && fs::exists(CR_DEFAULT_CXX_COMPILER)) {
+        cxx_compiler = CR_DEFAULT_CXX_COMPILER;
+    }
+#endif
     std::string build_type = "Release";
     std::string generator;
-    uint32_t jobs = std::clamp(std::thread::hardware_concurrency(), 1u, 4u);
+    uint32_t jobs = std::clamp(std::thread::hardware_concurrency(), 1u, 12u);
     uint32_t default_scale = 2u;
     bool recomp_only = false;
 
@@ -138,6 +246,12 @@ int main(int argc, char** argv) {
             build_type = argv[++i];
         } else if (arg == "--generator" && i + 1 < argc) {
             generator = argv[++i];
+        } else if (arg == "--cc" && i + 1 < argc) {
+            c_compiler = argv[++i];
+        } else if (arg == "--cxx" && i + 1 < argc) {
+            cxx_compiler = argv[++i];
+        } else if (arg == "--sdl3-src" && i + 1 < argc) {
+            sdl3_src_dir = argv[++i];
         } else if (arg == "--jobs" && i + 1 < argc) {
             jobs = std::max(1u, static_cast<uint32_t>(std::strtoul(argv[++i], nullptr, 10)));
         } else if (arg == "--scale" && i + 1 < argc) {
@@ -249,18 +363,35 @@ int main(int argc, char** argv) {
     std::printf("\n[cr-builder] Step 2/3: Configuring and building native cr-player (%s)...\n", build_type.c_str());
     std::vector<std::string> cfg_cmd = {
         "cmake",
-        "-S", source_dir.string(),
-        "-B", build_dir.string(),
-        "-DCR_RECOMP_GENERATED_DIR=" + gen_dir.string(),
+        "-S", source_dir.generic_string(),
+        "-B", build_dir.generic_string(),
+        "-DCR_RECOMP_GENERATED_DIR=" + gen_dir.generic_string(),
         "-DCR_BUILD_TESTS=OFF",
         "-DCMAKE_BUILD_TYPE=" + build_type,
     };
-    if (!generator.empty()) {
+
+    const fs::path cached_sdl3 = find_cached_sdl3_src(argv[0], sdl3_src_dir);
+    if (!cached_sdl3.empty()) {
+        std::printf("[cr-builder] Reusing cached SDL3 source: %s\n", cached_sdl3.string().c_str());
+        cfg_cmd.push_back("-DFETCHCONTENT_SOURCE_DIR_SDL3=" + cached_sdl3.generic_string());
+    }
+
+    std::string chosen_gen = generator;
+    if (chosen_gen.empty() && has_ninja_in_path() && has_cli_cxx_compiler(cxx_compiler)) {
+        chosen_gen = "Ninja";
+    }
+    if (!chosen_gen.empty()) {
         cfg_cmd.push_back("-G");
-        cfg_cmd.push_back(generator);
-    } else if (has_ninja_in_path()) {
-        cfg_cmd.push_back("-G");
-        cfg_cmd.push_back("Ninja");
+        cfg_cmd.push_back(chosen_gen);
+    }
+
+    if (!is_visual_studio_generator(chosen_gen)) {
+        if (!c_compiler.empty() && fs::exists(c_compiler, ec)) {
+            cfg_cmd.push_back("-DCMAKE_C_COMPILER=" + c_compiler.generic_string());
+        }
+        if (!cxx_compiler.empty() && fs::exists(cxx_compiler, ec)) {
+            cfg_cmd.push_back("-DCMAKE_CXX_COMPILER=" + cxx_compiler.generic_string());
+        }
     }
 
     if (run_cmd(cfg_cmd) != 0) {

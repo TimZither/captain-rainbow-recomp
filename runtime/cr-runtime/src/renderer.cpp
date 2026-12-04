@@ -583,6 +583,11 @@ bool GxRenderer::init(const RendererConfig& cfg, std::string& error_out) {
             shutdown();
             return false;
         }
+        // Wii GX EFB often clears alpha to 0 and disables alpha writes (GXSetAlphaUpdate(GX_FALSE)).
+        // SDL3 defaults RGBA32 textures to SDL_BLENDMODE_BLEND, which would blend alpha=0 pixels
+        // onto the black clear color and display a black screen unless blending is disabled.
+        SDL_SetTextureBlendMode(sdl_texture_, SDL_BLENDMODE_NONE);
+        SDL_SetTextureScaleMode(sdl_texture_, SDL_SCALEMODE_LINEAR);
         std::printf("[GxRenderer] SDL3 software fallback initialized (driver=%s, %ux%u, scale=%ux, threads=%u)\n",
                     SDL_GetRendererName(sdl_renderer_), fb_w_, fb_h_, scale, hw_threads);
     } else {
