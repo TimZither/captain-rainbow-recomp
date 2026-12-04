@@ -21,8 +21,10 @@ public:
 
 private:
     bool initialized_ = false;
+    bool sensor_enabled_ = false;
     float ir_x_ = 0.0f;
     float ir_y_ = 0.0f;
+    InputState last_state_{};
 };
 
 } // namespace cr

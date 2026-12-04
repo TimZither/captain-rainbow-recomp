@@ -28,6 +28,7 @@ namespace {
 constexpr size_t kRsxCmdBufSize = 1024u * 1024u;       // 1 MB command buffer
 constexpr size_t kRsxHostIoSize = 4u * 1024u * 1024u;  // 4 MB RSX host IO aperture
 constexpr size_t kMaxRsxVramTexBytes = 64u * 1024u * 1024u; // 64 MB VRAM texture LRU budget
+constexpr uint32_t kUcodeRingSlots = 64u;              // Ring slots for per-draw inline fragment uniforms
 
 struct RsxVertex {
     float pos[4];
@@ -45,8 +46,13 @@ enum class RsxProgKind : uint8_t {
 
 struct RsxFragProgram {
     rsxFragmentProgram* prog = nullptr;
+    const void* ucode_src = nullptr;
+    u32 ucode_size = 0;
+    u32 ucode_stride = 0;
     void* ucode_vram = nullptr;
     u32 ucode_offset = 0;
+    uint32_t ring_cursor = 0;
+    uint32_t ring_used_in_frame = 0;
 
     rsxProgramConst* u_alpha_cmp = nullptr;
     rsxProgramConst* u_alpha_aux = nullptr;
@@ -66,6 +72,7 @@ struct CachedRsxTex {
     u32 vram_offset = 0;
     uint16_t width = 0;
     uint16_t height = 0;
+    uint32_t pitch = 0;
     uint64_t data_hash = 0;
     size_t bytes = 0;
     uint64_t last_used = 0;
@@ -76,6 +83,7 @@ struct RsxEfbTex {
     u32 vram_offset = 0;
     uint16_t width = 0;
     uint16_t height = 0;
+    uint32_t pitch = 0;
 };
 
 inline u32 map_gx_cmp_to_rsx(uint8_t func) noexcept {
@@ -216,14 +224,16 @@ public:
         videoConfigure(0, &vcfg, nullptr, 0);
         gcmSetFlipMode(GCM_FLIP_VSYNC);
 
-        // Allocate double-buffered display surfaces in RSX GDDR3 VRAM
+        // Allocate double-buffered display surfaces in RSX GDDR3 VRAM (clear to black for letterbox bars)
         for (int i = 0; i < 2; ++i) {
-            disp_buf_[i] = rsxMemalign(64, static_cast<size_t>(disp_pitch_) * disp_h_);
+            const size_t disp_bytes = static_cast<size_t>(disp_pitch_) * disp_h_;
+            disp_buf_[i] = rsxMemalign(64, disp_bytes);
             if (!disp_buf_[i]) {
                 error_out = "rsxMemalign(display buffer) failed";
                 shutdown();
                 return false;
             }
+            std::memset(disp_buf_[i], 0, disp_bytes);
             rsxAddressToOffset(disp_buf_[i], &disp_offset_[i]);
             gcmSetDisplayBuffer(i, disp_offset_[i], disp_pitch_, disp_w_, disp_h_);
         }
@@ -312,12 +322,15 @@ public:
         }
         ++frame_counter_;
 
-        // Wait for previous flip before reusing back buffer
+        // Wait for previous flip before reusing back buffer & fragment ucode rings
         if (first_flip_done_) {
             while (gcmGetFlipStatus() != 0) {
                 usleep(200);
             }
             gcmResetFlipStatus();
+        }
+        for (auto& fp : frag_progs_) {
+            fp.ring_used_in_frame = 0;
         }
 
         // Pack all draw vertices for this frame into RSX VRAM vertex buffer
@@ -342,6 +355,7 @@ public:
                 dv.uv01[3] = sv.v[tc1];
             }
         }
+        rsxInvalidateVertexCache(ctx_);
 
         bind_efb_surface();
         clear_efb(frame.clear_color);
@@ -364,16 +378,20 @@ public:
         // Blit EFB display region to back display buffer with aspect-ratio letterboxing
         present_efb_to_display(frame);
 
-        // Optional readback (e.g. screenshot dump on PS3)
+        // Optional readback (resamples active frame.disp_src_* rect into fb_w_ x fb_h_)
         if (readback_rgba) {
             rsxFinish(ctx_, static_cast<u32>(frame_counter_));
             readback_rgba->resize(static_cast<size_t>(fb_w_) * fb_h_ * 4u);
             const auto* src = static_cast<const uint8_t*>(efb_color_);
-            const uint32_t copy_h = std::min(fb_h_, efb_h_);
-            const uint32_t copy_w = std::min(fb_w_, efb_w_);
-            for (uint32_t y = 0; y < copy_h; ++y) {
-                for (uint32_t x = 0; x < copy_w; ++x) {
-                    const size_t so = (static_cast<size_t>(y) * efb_w_ + x) * 4u;
+            const uint32_t sx0 = std::min<uint32_t>(frame.disp_src_x * scale_, efb_w_ - 1u);
+            const uint32_t sy0 = std::min<uint32_t>(frame.disp_src_y * scale_, efb_h_ - 1u);
+            const uint32_t sw = std::min<uint32_t>(std::max<uint32_t>(1u, frame.disp_src_w * scale_), efb_w_ - sx0);
+            const uint32_t sh = std::min<uint32_t>(std::max<uint32_t>(1u, frame.disp_src_h * scale_), efb_h_ - sy0);
+            for (uint32_t y = 0; y < fb_h_; ++y) {
+                const uint32_t sy = std::min<uint32_t>(efb_h_ - 1u, sy0 + static_cast<uint32_t>((static_cast<uint64_t>(y) * sh) / fb_h_));
+                for (uint32_t x = 0; x < fb_w_; ++x) {
+                    const uint32_t sx = std::min<uint32_t>(efb_w_ - 1u, sx0 + static_cast<uint32_t>((static_cast<uint64_t>(x) * sw) / fb_w_));
+                    const size_t so = (static_cast<size_t>(sy) * efb_w_ + sx) * 4u;
                     const size_t doff = (static_cast<size_t>(y) * fb_w_ + x) * 4u;
                     (*readback_rgba)[doff + 0u] = src[so + 1u]; // R
                     (*readback_rgba)[doff + 1u] = src[so + 2u]; // G
@@ -404,13 +422,20 @@ private:
             error_out = "rsxFragmentProgramGetUCode failed";
             return false;
         }
-        dst.ucode_vram = rsxMemalign(64, ucode_size);
+        dst.ucode_src = ucode;
+        dst.ucode_size = ucode_size;
+        dst.ucode_stride = (ucode_size + 63u) & ~63u;
+        dst.ucode_vram = rsxMemalign(64, static_cast<size_t>(dst.ucode_stride) * kUcodeRingSlots);
         if (!dst.ucode_vram) {
-            error_out = "rsxMemalign(fragment ucode) failed";
+            error_out = "rsxMemalign(fragment ucode ring) failed";
             return false;
         }
-        std::memcpy(dst.ucode_vram, ucode, ucode_size);
+        for (uint32_t s = 0; s < kUcodeRingSlots; ++s) {
+            std::memcpy(static_cast<uint8_t*>(dst.ucode_vram) + static_cast<size_t>(s) * dst.ucode_stride, ucode, ucode_size);
+        }
         rsxAddressToOffset(dst.ucode_vram, &dst.ucode_offset);
+        dst.ring_cursor = 0;
+        dst.ring_used_in_frame = 0;
 
         dst.u_alpha_cmp  = rsxFragmentProgramGetConst(dst.prog, "u_alpha_cmp");
         dst.u_alpha_aux  = rsxFragmentProgramGetConst(dst.prog, "u_alpha_aux");
@@ -489,6 +514,7 @@ private:
         sf.x = 0;
         sf.y = 0;
         rsxSetSurface(ctx_, &sf);
+        rsxSetZMinMaxControl(ctx_, GCM_TRUE, GCM_FALSE, GCM_FALSE);
     }
 
     void clear_efb(const float cc[4]) {
@@ -514,12 +540,12 @@ private:
                                  sizeof(RsxVertex), 4, GCM_VERTEX_DATA_TYPE_F32, GCM_LOCATION_RSX);
     }
 
-    void evict_vram_textures_if_needed() {
-        if (vram_tex_bytes_ <= kMaxRsxVramTexBytes) {
+    void evict_vram_textures_if_needed(bool force = false) {
+        if (!force && vram_tex_bytes_ <= kMaxRsxVramTexBytes) {
             return;
         }
         rsxFinish(ctx_, static_cast<u32>(frame_counter_));
-        const size_t target = (kMaxRsxVramTexBytes * 3u) / 4u;
+        const size_t target = force ? (vram_tex_bytes_ / 2u) : ((kMaxRsxVramTexBytes * 3u) / 4u);
         while (vram_tex_bytes_ > target && !tex_cache_.empty()) {
             auto oldest = tex_cache_.end();
             for (auto it = tex_cache_.begin(); it != tex_cache_.end(); ++it) {
@@ -542,13 +568,16 @@ private:
                          uint64_t data_hash,
                          u32& offset_out,
                          uint16_t& w_out,
-                         uint16_t& h_out) {
+                         uint16_t& h_out,
+                         uint32_t& pitch_out) {
         // Check live GXCopyTex EFB texture first
         if (auto eit = efb_texs_.find(key.addr);
-            eit != efb_texs_.end() && eit->second.width == key.width && eit->second.height == key.height) {
+            eit != efb_texs_.end() && eit->second.vram_ptr &&
+            eit->second.width == key.width && eit->second.height == key.height) {
             offset_out = eit->second.vram_offset;
             w_out = eit->second.width;
             h_out = eit->second.height;
+            pitch_out = eit->second.pitch;
             return true;
         }
 
@@ -558,6 +587,7 @@ private:
             offset_out = it->second.vram_offset;
             w_out = it->second.width;
             h_out = it->second.height;
+            pitch_out = it->second.pitch;
             return true;
         }
 
@@ -565,10 +595,11 @@ private:
         if (!dec || dec->width == 0u || dec->height == 0u || dec->rgba8.empty()) {
             return false;
         }
-        const size_t bytes = static_cast<size_t>(dec->width) * dec->height * 4u;
+        const uint32_t pitch = static_cast<uint32_t>(dec->width) * 4u;
+        const size_t bytes = static_cast<size_t>(pitch) * dec->height;
         void* vram = rsxMemalign(128, bytes);
         if (!vram) {
-            evict_vram_textures_if_needed();
+            evict_vram_textures_if_needed(true);
             vram = rsxMemalign(128, bytes);
             if (!vram) return false;
         }
@@ -580,19 +611,22 @@ private:
         rsxAddressToOffset(vram, &off);
         if (it != tex_cache_.end()) {
             if (it->second.vram_ptr) {
+                rsxFinish(ctx_, static_cast<u32>(frame_counter_));
                 rsxFree(it->second.vram_ptr);
                 vram_tex_bytes_ -= it->second.bytes;
             }
-            it->second = CachedRsxTex{vram, off, dec->width, dec->height, data_hash, bytes, frame_counter_};
+            it->second = CachedRsxTex{vram, off, dec->width, dec->height, pitch, data_hash, bytes, frame_counter_};
         } else {
-            tex_cache_.emplace(key, CachedRsxTex{vram, off, dec->width, dec->height, data_hash, bytes, frame_counter_});
+            tex_cache_.emplace(key, CachedRsxTex{vram, off, dec->width, dec->height, pitch, data_hash, bytes, frame_counter_});
         }
         vram_tex_bytes_ += bytes;
-        evict_vram_textures_if_needed();
+        rsxInvalidateTextureCache(ctx_, GCM_INVALIDATE_TEXTURE);
+        evict_vram_textures_if_needed(false);
 
         offset_out = off;
         w_out = dec->width;
         h_out = dec->height;
+        pitch_out = pitch;
         return true;
     }
 
@@ -600,6 +634,7 @@ private:
                       u32 vram_offset,
                       uint16_t w,
                       uint16_t h,
+                      uint32_t pitch,
                       uint8_t wrap_s,
                       uint8_t wrap_t) {
         if (!attrib) return;
@@ -621,10 +656,9 @@ private:
         tex.height = h;
         tex.depth = 1;
         tex.location = GCM_LOCATION_RSX;
-        tex.pitch = static_cast<u32>(w) * 4u;
+        tex.pitch = pitch;
         tex.offset = vram_offset;
 
-        rsxInvalidateTextureCache(ctx_, GCM_INVALIDATE_TEXTURE);
         rsxLoadTexture(ctx_, unit, &tex);
         rsxTextureControl(ctx_, unit, GCM_TRUE, 0 << 8, 12 << 8, GCM_TEXTURE_MAX_ANISO_1);
         rsxTextureFilter(ctx_, unit, 0, GCM_TEXTURE_LINEAR, GCM_TEXTURE_LINEAR, GCM_TEXTURE_CONVOLUTION_QUINCUNX);
@@ -640,13 +674,17 @@ private:
                 continue;
             }
 
-            // Viewport (Y-flipped to match Wii GX screen space)
-            const u16 vx = static_cast<u16>(std::clamp(dc.vp_x * sc, 0.0f, static_cast<float>(efb_w_)));
-            const u16 vy = static_cast<u16>(std::clamp(dc.vp_y * sc, 0.0f, static_cast<float>(efb_h_)));
-            const u16 vw = static_cast<u16>(std::max(1.0f, dc.vp_w * sc));
-            const u16 vh = static_cast<u16>(std::max(1.0f, dc.vp_h * sc));
-            f32 vp_scale[4] = {vw * 0.5f, -vh * 0.5f, (dc.vp_max_z - dc.vp_min_z), 0.0f};
-            f32 vp_off[4] = {vx + vw * 0.5f, vy + vh * 0.5f, dc.vp_min_z, 0.0f};
+            // Viewport (Y-flipped to match Wii GX screen space; OpenGL Z [-1..+1] -> [vp_min_z..vp_max_z])
+            const float fvx = dc.vp_x * sc;
+            const float fvy = dc.vp_y * sc;
+            const float fvw = std::max(1.0f, dc.vp_w * sc);
+            const float fvh = std::max(1.0f, dc.vp_h * sc);
+            const u16 vx = static_cast<u16>(std::clamp(fvx, 0.0f, static_cast<float>(efb_w_ - 1u)));
+            const u16 vy = static_cast<u16>(std::clamp(fvy, 0.0f, static_cast<float>(efb_h_ - 1u)));
+            const u16 vw = static_cast<u16>(std::clamp(fvw, 1.0f, static_cast<float>(efb_w_ - vx)));
+            const u16 vh = static_cast<u16>(std::clamp(fvh, 1.0f, static_cast<float>(efb_h_ - vy)));
+            f32 vp_scale[4] = {fvw * 0.5f, -fvh * 0.5f, 0.5f * (dc.vp_max_z - dc.vp_min_z), 0.0f};
+            f32 vp_off[4] = {fvx + fvw * 0.5f, fvy + fvh * 0.5f, 0.5f * (dc.vp_max_z + dc.vp_min_z), 0.0f};
             rsxSetViewport(ctx_, vx, vy, vw, vh, dc.vp_min_z, dc.vp_max_z, vp_scale, vp_off);
 
             const u16 sx = static_cast<u16>(std::min<uint32_t>(dc.scissor_x * scale_, efb_w_));
@@ -671,48 +709,66 @@ private:
             } else {
                 rsxSetCullFaceEnable(ctx_, GCM_TRUE);
                 rsxSetFrontFace(ctx_, GCM_FRONTFACE_CW);
-                rsxSetCullFace(ctx_, (dc.cull_mode == 1u) ? GCM_CULL_FRONT : GCM_CULL_BACK);
+                // Matches gpu_metal.cpp / renderer.cpp: cull_mode 1 = BACK, cull_mode 2 = FRONT
+                rsxSetCullFace(ctx_, (dc.cull_mode == 1u) ? GCM_CULL_BACK : GCM_CULL_FRONT);
             }
 
             if (dc.blend_enable) {
                 rsxSetBlendEnable(ctx_, GCM_TRUE);
-                const u16 sf = map_gx_blend_factor(dc.src_factor, true);
-                const u16 df = map_gx_blend_factor(dc.dst_factor, false);
-                rsxSetBlendFunc(ctx_, sf, df, sf, df);
-                const u16 eq = dc.blend_subtract ? GCM_FUNC_REVERSE_SUBTRACT : GCM_FUNC_ADD;
-                rsxSetBlendEquation(ctx_, eq, eq);
+                if (dc.blend_subtract) {
+                    // Wii GX BM_SUBTRACT ignores src/dst factors: dst - src; alpha is not blended
+                    rsxSetBlendFunc(ctx_, GCM_ONE, GCM_ONE, GCM_ONE, GCM_ZERO);
+                    rsxSetBlendEquation(ctx_, GCM_FUNC_REVERSE_SUBTRACT, GCM_FUNC_ADD);
+                } else {
+                    const u16 sf = map_gx_blend_factor(dc.src_factor, true);
+                    const u16 df = map_gx_blend_factor(dc.dst_factor, false);
+                    rsxSetBlendFunc(ctx_, sf, df, GCM_ONE, GCM_ZERO);
+                    rsxSetBlendEquation(ctx_, GCM_FUNC_ADD, GCM_FUNC_ADD);
+                }
             } else {
                 rsxSetBlendEnable(ctx_, GCM_FALSE);
             }
 
-            // Select specialized NV47 fragment program
+            // Select specialized NV47 fragment program and allocate a ring-buffered ucode slot
             const RsxProgKind kind = classify_draw_rsx(dc);
-            const auto& fp = frag_progs_[static_cast<size_t>(kind)];
+            auto& fp = frag_progs_[static_cast<size_t>(kind)];
+            if (fp.ring_used_in_frame >= kUcodeRingSlots) {
+                rsxFinish(ctx_, static_cast<u32>(frame_counter_));
+                fp.ring_used_in_frame = 0;
+            }
+            const uint32_t slot = fp.ring_cursor;
+            fp.ring_cursor = (fp.ring_cursor + 1u) % kUcodeRingSlots;
+            ++fp.ring_used_in_frame;
+            const size_t slot_byte_off = static_cast<size_t>(slot) * fp.ucode_stride;
+            std::memcpy(static_cast<uint8_t*>(fp.ucode_vram) + slot_byte_off, fp.ucode_src, fp.ucode_size);
+            const u32 slot_ucode_off = fp.ucode_offset + static_cast<u32>(slot_byte_off);
 
             // Bind textures as needed
             const uint8_t m0 = dc.tev_stages[0].tex_map & 7u;
             u32 t0_off = white_tex_offset_;
             uint16_t t0_w = 1, t0_h = 1;
+            uint32_t t0_pitch = 4;
             bool has_t0 = false;
             if (dc.tev_stages[0].tex_enable && dc.tex_bound[m0]) {
-                has_t0 = resolve_texture(gx, dc.tex_keys[m0], dc.tex_data_hash[m0], t0_off, t0_w, t0_h);
+                has_t0 = resolve_texture(gx, dc.tex_keys[m0], dc.tex_data_hash[m0], t0_off, t0_w, t0_h, t0_pitch);
             }
             if (fp.tex0) {
-                bind_sampler(fp.tex0, t0_off, t0_w, t0_h, dc.tex_wrap_s[m0], dc.tex_wrap_t[m0]);
+                bind_sampler(fp.tex0, t0_off, t0_w, t0_h, t0_pitch, dc.tex_wrap_s[m0], dc.tex_wrap_t[m0]);
             }
 
             u32 t1_off = white_tex_offset_;
             uint16_t t1_w = 1, t1_h = 1;
+            uint32_t t1_pitch = 4;
             bool has_t1 = false;
             if (fp.tex1) {
                 const uint8_t m1 = (dc.num_tev_stages > 1u ? dc.tev_stages[1].tex_map : 1u) & 7u;
                 if (dc.num_tev_stages > 1u && dc.tev_stages[1].tex_enable && dc.tex_bound[m1]) {
-                    has_t1 = resolve_texture(gx, dc.tex_keys[m1], dc.tex_data_hash[m1], t1_off, t1_w, t1_h);
+                    has_t1 = resolve_texture(gx, dc.tex_keys[m1], dc.tex_data_hash[m1], t1_off, t1_w, t1_h, t1_pitch);
                 }
-                bind_sampler(fp.tex1, t1_off, t1_w, t1_h, dc.tex_wrap_s[m1], dc.tex_wrap_t[m1]);
+                bind_sampler(fp.tex1, t1_off, t1_w, t1_h, t1_pitch, dc.tex_wrap_s[m1], dc.tex_wrap_t[m1]);
             }
 
-            // Upload fragment uniforms
+            // Patch fragment uniforms into this draw's dedicated ucode ring slot
             const uint32_t ac = dc.alpha_cmp;
             const uint8_t comp0 = static_cast<uint8_t>((ac >> 16u) & 7u);
             const uint8_t comp1 = static_cast<uint8_t>((ac >> 19u) & 7u);
@@ -727,59 +783,86 @@ private:
             float u_alpha_aux[4] = {static_cast<float>(logic), alpha_en ? 1.0f : 0.0f, 0.0f, 0.0f};
             float u_fog_params[4] = {dc.fog_a, dc.fog_b_mag, dc.fog_b_scale, dc.fog_c};
             float u_fog_color[4] = {dc.fog_color[0], dc.fog_color[1], dc.fog_color[2], 1.0f};
-            float u_fog_ctrl[4] = {static_cast<float>(dc.fog_type), dc.fog_ortho ? 1.0f : 0.0f, 0.0f, 0.0f};
+            float u_fog_ctrl[4] = {static_cast<float>(dc.fog_type), dc.fog_ortho ? 1.0f : 0.0f, dc.vp_min_z, dc.vp_max_z};
 
-            if (fp.u_alpha_cmp)  rsxSetFragmentProgramParameter(ctx_, fp.prog, fp.u_alpha_cmp,  u_alpha_cmp,  fp.ucode_offset, GCM_LOCATION_RSX);
-            if (fp.u_alpha_aux)  rsxSetFragmentProgramParameter(ctx_, fp.prog, fp.u_alpha_aux,  u_alpha_aux,  fp.ucode_offset, GCM_LOCATION_RSX);
-            if (fp.u_fog_params) rsxSetFragmentProgramParameter(ctx_, fp.prog, fp.u_fog_params, u_fog_params, fp.ucode_offset, GCM_LOCATION_RSX);
-            if (fp.u_fog_color)  rsxSetFragmentProgramParameter(ctx_, fp.prog, fp.u_fog_color,  u_fog_color,  fp.ucode_offset, GCM_LOCATION_RSX);
-            if (fp.u_fog_ctrl)   rsxSetFragmentProgramParameter(ctx_, fp.prog, fp.u_fog_ctrl,   u_fog_ctrl,   fp.ucode_offset, GCM_LOCATION_RSX);
+            if (fp.u_alpha_cmp)  rsxSetFragmentProgramParameter(ctx_, fp.prog, fp.u_alpha_cmp,  u_alpha_cmp,  slot_ucode_off, GCM_LOCATION_RSX);
+            if (fp.u_alpha_aux)  rsxSetFragmentProgramParameter(ctx_, fp.prog, fp.u_alpha_aux,  u_alpha_aux,  slot_ucode_off, GCM_LOCATION_RSX);
+            if (fp.u_fog_params) rsxSetFragmentProgramParameter(ctx_, fp.prog, fp.u_fog_params, u_fog_params, slot_ucode_off, GCM_LOCATION_RSX);
+            if (fp.u_fog_color)  rsxSetFragmentProgramParameter(ctx_, fp.prog, fp.u_fog_color,  u_fog_color,  slot_ucode_off, GCM_LOCATION_RSX);
+            if (fp.u_fog_ctrl)   rsxSetFragmentProgramParameter(ctx_, fp.prog, fp.u_fog_ctrl,   u_fog_ctrl,   slot_ucode_off, GCM_LOCATION_RSX);
 
             if (fp.u_konst) {
                 float kc[4] = {0.0f, 0.0f, 0.0f, 1.0f};
-                if (dc.num_tev_stages > 1u) {
+                if (kind == RsxProgKind::Nw4r2Stage && dc.num_tev_stages > 1u) {
                     extract_konst_rgb(dc.tev_stages[1].kcolor_sel, dc.konst_reg, kc);
                 }
-                rsxSetFragmentProgramParameter(ctx_, fp.prog, fp.u_konst, kc, fp.ucode_offset, GCM_LOCATION_RSX);
+                rsxSetFragmentProgramParameter(ctx_, fp.prog, fp.u_konst, kc, slot_ucode_off, GCM_LOCATION_RSX);
             }
             if (fp.u_tev_c0) {
-                float c0[4] = {1.0f, 1.0f, 1.0f, 1.0f};
-                rsxSetFragmentProgramParameter(ctx_, fp.prog, fp.u_tev_c0, c0, fp.ucode_offset, GCM_LOCATION_RSX);
+                const bool null_ras = (dc.tev_stages[0].ras_chan == 7u);
+                float c0[4] = {null_ras ? 0.0f : 1.0f, null_ras ? 0.0f : 1.0f, null_ras ? 0.0f : 1.0f, null_ras ? 0.0f : 1.0f};
+                rsxSetFragmentProgramParameter(ctx_, fp.prog, fp.u_tev_c0, c0, slot_ucode_off, GCM_LOCATION_RSX);
             }
             if (fp.u_tev_c1) {
-                float c1[4] = {dc.tev_reg[2][0], dc.tev_reg[2][1], dc.tev_reg[2][2], dc.tev_reg[2][3]};
-                if (kind == RsxProgKind::Multi && dc.num_tev_stages <= 1u) {
-                    c1[0] = c1[1] = c1[2] = c1[3] = 1.0f;
+                float c1[4] = {1.0f, 1.0f, 1.0f, 1.0f};
+                if (kind == RsxProgKind::Nw4r2Stage) {
+                    c1[0] = dc.tev_reg[2][0];
+                    c1[1] = dc.tev_reg[2][1];
+                    c1[2] = dc.tev_reg[2][2];
+                    c1[3] = dc.tev_reg[2][3];
                 }
-                rsxSetFragmentProgramParameter(ctx_, fp.prog, fp.u_tev_c1, c1, fp.ucode_offset, GCM_LOCATION_RSX);
+                rsxSetFragmentProgramParameter(ctx_, fp.prog, fp.u_tev_c1, c1, slot_ucode_off, GCM_LOCATION_RSX);
             }
             if (fp.u_mix_ctrl) {
                 float mc[4] = {has_t0 ? 1.0f : 0.0f, has_t1 ? 1.0f : 0.0f, 0.0f, 1.0f};
-                rsxSetFragmentProgramParameter(ctx_, fp.prog, fp.u_mix_ctrl, mc, fp.ucode_offset, GCM_LOCATION_RSX);
+                rsxSetFragmentProgramParameter(ctx_, fp.prog, fp.u_mix_ctrl, mc, slot_ucode_off, GCM_LOCATION_RSX);
             }
 
-            rsxLoadFragmentProgramLocation(ctx_, fp.prog, fp.ucode_offset, GCM_LOCATION_RSX);
+            rsxLoadFragmentProgramLocation(ctx_, fp.prog, slot_ucode_off, GCM_LOCATION_RSX);
             rsxDrawVertexArray(ctx_, GCM_TYPE_TRIANGLES, dc.first_vertex, dc.vertex_count);
         }
     }
 
     void capture_efb_copy(const gx::EfbCopyOp& op) {
-        if (op.is_depth_copy || op.dst_w == 0u || op.dst_h == 0u) {
+        if (op.dst_w == 0u || op.dst_h == 0u) {
             return;
         }
+        if (efb_texs_.size() > 64u && efb_texs_.find(op.dst_va) == efb_texs_.end()) {
+            rsxFinish(ctx_, static_cast<u32>(frame_counter_));
+            for (auto& [va, t] : efb_texs_) {
+                if (t.vram_ptr) rsxFree(t.vram_ptr);
+            }
+            efb_texs_.clear();
+        }
+        // RSX gcmTransferSurface requires 64-byte aligned pitch
+        const uint32_t aligned_pitch = (static_cast<uint32_t>(op.dst_w) * 4u + 63u) & ~63u;
+        const size_t alloc_bytes = static_cast<size_t>(aligned_pitch) * op.dst_h;
         auto& entry = efb_texs_[op.dst_va];
-        if (!entry.vram_ptr || entry.width != op.dst_w || entry.height != op.dst_h) {
+        if (!entry.vram_ptr || entry.width != op.dst_w || entry.height != op.dst_h || entry.pitch != aligned_pitch) {
             if (entry.vram_ptr) {
                 rsxFinish(ctx_, static_cast<u32>(frame_counter_));
                 rsxFree(entry.vram_ptr);
                 entry.vram_ptr = nullptr;
             }
-            entry.vram_ptr = rsxMemalign(128, static_cast<size_t>(op.dst_w) * op.dst_h * 4u);
+            entry.vram_ptr = rsxMemalign(128, alloc_bytes);
             if (!entry.vram_ptr) return;
             rsxAddressToOffset(entry.vram_ptr, &entry.vram_offset);
             entry.width = op.dst_w;
             entry.height = op.dst_h;
+            entry.pitch = aligned_pitch;
         }
+        if (op.is_depth_copy) {
+            // Clear target to 0 so stale color captures are never sampled after a Z-buffer copy
+            rsxFinish(ctx_, static_cast<u32>(frame_counter_));
+            std::memset(entry.vram_ptr, 0, alloc_bytes);
+            rsxInvalidateTextureCache(ctx_, GCM_INVALIDATE_TEXTURE);
+            return;
+        }
+
+        const u32 sx = std::min<u32>(op.src_x * scale_, efb_w_ - 1u);
+        const u32 sy = std::min<u32>(op.src_y * scale_, efb_h_ - 1u);
+        const u32 sw = std::min<u32>(std::max<u32>(1u, op.src_w * scale_), efb_w_ - sx);
+        const u32 sh = std::min<u32>(std::max<u32>(1u, op.src_h * scale_), efb_h_ - sy);
 
         gcmTransferScale scale{};
         scale.conversion = GCM_TRANSFER_CONVERSION_TRUNCATE;
@@ -793,8 +876,6 @@ private:
         scale.outY = 0;
         scale.outW = op.dst_w;
         scale.outH = op.dst_h;
-        const u32 sw = std::max<u32>(1u, op.src_w * scale_);
-        const u32 sh = std::max<u32>(1u, op.src_h * scale_);
         scale.ratioX = rsxGetFixedSint32(static_cast<float>(sw) / static_cast<float>(op.dst_w));
         scale.ratioY = rsxGetFixedSint32(static_cast<float>(sh) / static_cast<float>(op.dst_h));
         scale.inW = static_cast<u16>(efb_w_);
@@ -803,16 +884,17 @@ private:
         scale.origin = GCM_TRANSFER_ORIGIN_CORNER;
         scale.interp = GCM_TRANSFER_INTERPOLATOR_LINEAR;
         scale.offset = efb_color_offset_;
-        scale.inX = rsxGetFixedUint16(static_cast<float>(op.src_x * scale_));
-        scale.inY = rsxGetFixedUint16(static_cast<float>(op.src_y * scale_));
+        scale.inX = rsxGetFixedUint16(static_cast<float>(sx));
+        scale.inY = rsxGetFixedUint16(static_cast<float>(sy));
 
         gcmTransferSurface surf{};
         surf.format = GCM_TRANSFER_SURFACE_FORMAT_A8R8G8B8;
-        surf.pitch = static_cast<u16>(op.dst_w * 4u);
+        surf.pitch = static_cast<u16>(aligned_pitch);
         surf.offset = entry.vram_offset;
 
         rsxSetTransferScaleMode(ctx_, GCM_TRANSFER_LOCAL_TO_LOCAL, GCM_TRANSFER_SURFACE);
         rsxSetTransferScaleSurface(ctx_, &scale, &surf);
+        rsxInvalidateTextureCache(ctx_, GCM_INVALIDATE_TEXTURE);
     }
 
     void present_efb_to_display(const gx::FramePacket& frame) {

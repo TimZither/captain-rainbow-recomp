@@ -159,6 +159,16 @@ std::optional<uint32_t> detect_jump_table_addr(const DolImage& dol, uint32_t fun
             if ((op == 33u || op == 35u || op == 41u || op == 43u) && insn.rA() != 0u) {
                 clear_reg(insn.rA());
             }
+        } else if (op == 37u || op == 39u || op == 45u || op == 49u || op == 51u || op == 53u || op == 55u) {
+            // Store/float with update clobbers rA
+            if (insn.rA() != 0u) {
+                clear_reg(insn.rA());
+            }
+        } else if (op == 46u) {
+            // lmw clobbers rD..r31
+            for (uint32_t r = insn.rD(); r < 32u; ++r) {
+                clear_reg(r);
+            }
         } else if (op == 20u || op == 21u || op == 23u || (op >= 24u && op <= 29u)) {
             // Rotate / shift / logical immediates write rA
             clear_reg(insn.rA());
@@ -175,8 +185,14 @@ std::optional<uint32_t> detect_jump_table_addr(const DolImage& dol, uint32_t fun
                        xo9 == 235u || xo9 == 266u || xo9 == 459u || xo9 == 491u ||
                        xo10 == 11u || xo10 == 19u || xo10 == 20u || xo10 == 23u || xo10 == 55u ||
                        xo10 == 75u || xo10 == 83u || xo10 == 87u || xo10 == 119u || xo10 == 279u ||
-                       xo10 == 311u || xo10 == 339u || xo10 == 343u || xo10 == 371u || xo10 == 375u) {
+                       xo10 == 311u || xo10 == 339u || xo10 == 343u || xo10 == 371u || xo10 == 375u ||
+                       xo10 == 534u || xo10 == 790u) {
                 clear_reg(insn.rD());
+            }
+            if ((xo10 == 55u || xo10 == 119u || xo10 == 183u || xo10 == 247u || xo10 == 311u ||
+                 xo10 == 375u || xo10 == 439u || xo10 == 567u || xo10 == 631u || xo10 == 695u || xo10 == 759u) &&
+                insn.rA() != 0u) {
+                clear_reg(insn.rA()); // Indexed load/store-with-update clobbers rA
             }
         }
     }
@@ -187,7 +203,8 @@ std::optional<uint32_t> detect_jump_table_addr(const DolImage& dol, uint32_t fun
             // Validate that the candidate table's first entry actually points into the same text section near this switch
             const auto first_target = dol.read32(reg_val[r]);
             if (ts && first_target && (*first_target & 3u) == 0u && ts->contains(*first_target) &&
-                *first_target >= func_start && *first_target <= lwzx_va + 0x10000u) {
+                *first_target >= func_start &&
+                static_cast<uint64_t>(*first_target) <= static_cast<uint64_t>(lwzx_va) + 0x10000ull) {
                 base_reg = static_cast<int>(r);
                 return reg_val[base_reg];
             }
@@ -357,7 +374,8 @@ AnalysisResult Analyzer::analyze(const DolImage& dol) const {
             if (!target || (*target & 3u) != 0u || !pj.ts->contains(*target)) {
                 break;
             }
-            if (*target < pj.fstart || *target >= pj.fmax || (*target > pj.pc + 0x10000u)) {
+            if (*target < pj.fstart || *target >= pj.fmax ||
+                static_cast<uint64_t>(*target) > static_cast<uint64_t>(pj.pc) + 0x10000ull) {
                 break;
             }
             if (*target != pj.fstart && has_stack_prologue(*target)) {

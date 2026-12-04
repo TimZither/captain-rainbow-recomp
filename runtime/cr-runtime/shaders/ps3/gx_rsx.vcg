@@ -1,5 +1,6 @@
 // PlayStation 3 RSX Vertex Program (PSL1GHT cgcomp -v)
-// Maps Wii GX clip-space NDC Z [-1 near .. 0 far] -> RSX [0 near .. 1 far] via z' = w + z.
+// Maps Wii GX clip-space NDC Z [-1 near .. 0 far] -> RSX OpenGL clip space [-w near .. +w far]
+// via z_clip = w + 2*z, while passing z_01 = w + z in out_zw for exact Wii [0..1] fog depth.
 
 void main(
     float4 in_pos    : POSITION,
@@ -10,9 +11,10 @@ void main(
     out float4 out_uv01  : TEXCOORD0,
     out float2 out_zw    : TEXCOORD1
 ) {
-    float z_rsx = in_pos.w + in_pos.z;
-    out_pos  = float4(in_pos.x, in_pos.y, z_rsx, in_pos.w);
+    float z_01   = in_pos.w + in_pos.z;
+    float z_clip = in_pos.w + 2.0 * in_pos.z;
+    out_pos  = float4(in_pos.x, in_pos.y, z_clip, in_pos.w);
     out_col  = in_col;
     out_uv01 = in_uv01;
-    out_zw   = float2(z_rsx, in_pos.w);
+    out_zw   = float2(z_01, in_pos.w);
 }

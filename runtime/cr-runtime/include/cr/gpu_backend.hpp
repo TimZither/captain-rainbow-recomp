@@ -30,10 +30,18 @@ public:
 
 // Creates a cross-platform SDL3 GPU backend (Metal MSL on macOS, D3D12 DXBC on Windows, Vulkan SPIR-V on Linux/Windows;
 // returns nullptr if unavailable so caller falls back to the multi-threaded software rasterizer).
+#if defined(CR_PLATFORM_PS3) || defined(__lv2ppu__)
+inline std::unique_ptr<GpuBackend> create_sdl_gpu_backend() { return nullptr; }
+#else
 std::unique_ptr<GpuBackend> create_sdl_gpu_backend();
+#endif
 
 // Creates the PlayStation 3 RSX (PSL1GHT libgcm/rsx + Cg microcode) hardware GPU backend.
 // Returns nullptr on non-PS3 targets.
+#if defined(CR_PLATFORM_PS3) || defined(__lv2ppu__)
 std::unique_ptr<GpuBackend> create_rsx_gpu_backend();
+#else
+inline std::unique_ptr<GpuBackend> create_rsx_gpu_backend() { return nullptr; }
+#endif
 
 } // namespace cr

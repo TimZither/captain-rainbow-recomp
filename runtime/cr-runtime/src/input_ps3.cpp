@@ -78,6 +78,11 @@ bool Ps3Input::poll(InputState& out) {
     padInfo2 info{};
     ioPadGetInfo2(&info);
     if (info.port_status[0] & 1u) {
+        if (!sensor_enabled_) {
+            // Enable Sixaxis accelerometer reporting so SENSOR_X/Y/Z are populated instead of staying 0
+            ioPadSetPortSetting(0, PAD_SETTINGS_SENSOR_ON);
+            sensor_enabled_ = true;
+        }
         padData pad{};
         if (ioPadGetData(0, &pad) == 0 && pad.len > 0) {
             // Left stick -> Wii Nunchuk stick (Y inverted so up = +1.0)
@@ -112,15 +117,27 @@ bool Ps3Input::poll(InputState& out) {
             if (pad.BTN_LEFT)                   st.buttons |= 0x0001u; // D-Left
             if (pad.BTN_RIGHT)                  st.buttons |= 0x0002u; // D-Right
 
-            // Triangle or Sixaxis accelerometer spike -> Wii Remote shake
-            const float ax = (static_cast<float>(pad.SENSOR_X) - 512.0f) / 128.0f;
-            const float ay = (static_cast<float>(pad.SENSOR_Y) - 512.0f) / 128.0f;
-            const float az = (static_cast<float>(pad.SENSOR_Z) - 512.0f) / 128.0f;
-            const float accel_mag = std::sqrt(ax * ax + ay * ay + az * az);
-            if (pad.BTN_TRIANGLE || (pad.len >= 24 && accel_mag > 1.85f)) {
+            // Triangle or live Sixaxis accelerometer spike -> Wii Remote shake
+            const bool has_sensor = sensor_enabled_ && pad.len >= 24 &&
+                                    (pad.SENSOR_X != 0 || pad.SENSOR_Y != 0 || pad.SENSOR_Z != 0);
+            float accel_mag = 0.0f;
+            if (has_sensor) {
+                const float ax = (static_cast<float>(pad.SENSOR_X) - 512.0f) / 128.0f;
+                const float ay = (static_cast<float>(pad.SENSOR_Y) - 512.0f) / 128.0f;
+                const float az = (static_cast<float>(pad.SENSOR_Z) - 512.0f) / 128.0f;
+                accel_mag = std::sqrt(ax * ax + ay * ay + az * az);
+            }
+            if (pad.BTN_TRIANGLE || (has_sensor && accel_mag > 1.85f)) {
                 st.shake = true;
             }
+            last_state_ = st;
+        } else {
+            // PSL1GHT returns pad.len == 0 when no new BT/USB report arrived since last poll; preserve held inputs
+            st = last_state_;
         }
+    } else {
+        sensor_enabled_ = false;
+        last_state_ = InputState{};
     }
     out = st;
     return true;

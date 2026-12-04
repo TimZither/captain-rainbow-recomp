@@ -1741,6 +1741,8 @@ void test_dispatch_table_compact_memory_and_prologue() {
 
     CHECK(!cr::dispatch_prologue(0x80004100u, ctx, mem));
     CHECK(g_trace_hits == 1 && g_hle_hits == 0);
+    tbl.call(ctx, mem, 0x80004100u);
+    CHECK(g_fn_hits == 1);
 
     CHECK(cr::dispatch_prologue(0x80004200u, ctx, mem));
     CHECK(g_trace_hits == 2 && g_hle_hits == 1);
@@ -1749,8 +1751,7 @@ void test_dispatch_table_compact_memory_and_prologue() {
     CHECK(tbl.lookup(0x80004200u) == hle_fn);
     CHECK(tbl.lookup(0x81000000u) == normal_fn);
 
-    tbl.set_trace_callback(nullptr);
-    tbl.configure_dense_range(0u, 0u);
+    tbl.clear();
 }
 
 void test_gx_cpu_tex_lru_and_release() {
@@ -1782,7 +1783,18 @@ void test_gx_cpu_tex_lru_and_release() {
     CHECK(t2 != nullptr && t2->rgba8.size() == 1024u);
     CHECK(gx.tex_cache_bytes() <= 1024u);
 
+    // ScopedCpuTexPin must prevent mid-pass eviction (no UAF on t1_pinned when k2 is decoded)
+    {
+        cr::gx::GxFifoProcessor::ScopedCpuTexPin pin(gx);
+        const auto* t1_pinned = gx.get_or_decode_texture(k1, 111u);
+        const auto* t2_pinned = gx.get_or_decode_texture(k2, 222u);
+        CHECK(t1_pinned != nullptr && t2_pinned != nullptr);
+        CHECK(t1_pinned->rgba8[0] == 0u && t2_pinned->rgba8[0] == 255u);
+    }
+    CHECK(gx.tex_cache_bytes() <= 1024u);
+
     // Post-GPU-upload pixel release must drop CPU RGBA8 memory to 0 and re-decode cleanly if needed again
+    gx.release_cpu_texture_pixels(k1);
     gx.release_cpu_texture_pixels(k2);
     CHECK(gx.tex_cache_bytes() == 0u);
     const auto* t2_again = gx.get_or_decode_texture(k2, 222u);

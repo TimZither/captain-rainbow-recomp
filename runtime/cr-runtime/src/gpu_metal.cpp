@@ -1074,14 +1074,16 @@ public:
             return false;
         }
 
-        const size_t total_tex_bytes = prepare_frame_textures(frame, gx);
-
         SDL_GPUCommandBuffer* cmd = SDL_AcquireGPUCommandBuffer(device_);
         if (!cmd) return false;
 
-        if (!upload_frame_resources(cmd, frame, gx, vtx_bytes, total_tex_bytes)) {
-            SDL_CancelGPUCommandBuffer(cmd);
-            return false;
+        {
+            gx::GxFifoProcessor::ScopedCpuTexPin tex_pin(gx);
+            const size_t total_tex_bytes = prepare_frame_textures(frame, gx);
+            if (!upload_frame_resources(cmd, frame, gx, vtx_bytes, total_tex_bytes)) {
+                SDL_CancelGPUCommandBuffer(cmd);
+                return false;
+            }
         }
 
         record_render_passes(cmd, frame, vtx_bytes);

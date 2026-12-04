@@ -1223,6 +1223,24 @@ bool Lifter::lift_instruction(uint32_t pc,
     return false;
 }
 
+static bool emits_no_statement(uint32_t raw_insn) noexcept {
+    if (raw_insn == 0x60000000u) return true; // canonical NOP
+    const PpcInsn i{raw_insn};
+    const uint32_t op = i.op();
+    if (op == 17u) return true; // sc
+    if (op == 19u && i.xo10() == 150u) return true; // isync
+    if (op == 31u) {
+        switch (i.xo10()) {
+            case 54u: case 86u: case 246u: case 278u:
+            case 470u: case 598u: case 854u: case 982u:
+                return true; // dcbst/dcbf/dcbtst/dcbt/dcbi/sync/eieio/icbi
+            default:
+                break;
+        }
+    }
+    return false;
+}
+
 void Lifter::emit_function(const DolImage& dol,
                            const FunctionInfo& fn,
                            const AnalysisResult& analysis,
@@ -1247,8 +1265,8 @@ void Lifter::emit_function(const DolImage& dol,
         if (opts.emit_pc_comments) {
             out << "    // " << hex32(pc) << ": " << hex32(*w) << "\n";
         }
-        lift_instruction(pc, *w, fn, analysis, out, stats);
-        if (*w != 0x60000000u) { // canonical NOP emits no statement
+        const bool lifted = lift_instruction(pc, *w, fn, analysis, out, stats);
+        if (lifted && !emits_no_statement(*w)) {
             pending_label = false;
         }
     }

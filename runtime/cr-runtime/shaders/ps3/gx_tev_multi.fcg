@@ -14,8 +14,9 @@ bool gx_alpha_op(float op, float a8, float refv) {
 
 float3 apply_gx_fog(float3 rgb, float2 zw, float4 fog_params, float4 fog_color, float4 fog_ctrl) {
     float fog_type = fog_ctrl.x;
-    if (fog_type < 0.5) return rgb;
-    float z_hw = saturate((abs(zw.y) > 1e-6) ? (zw.x / zw.y) : 1.0);
+    if (fog_type < 1.5 || (fog_type > 2.5 && fog_type < 3.5)) return rgb;
+    float z_01 = saturate((abs(zw.y) > 1e-6) ? (zw.x / zw.y) : 1.0);
+    float z_hw = saturate(lerp(fog_ctrl.z, fog_ctrl.w, z_01));
     float ze;
     if (fog_ctrl.y > 0.5) {
         ze = fog_params.x * z_hw;
@@ -66,7 +67,7 @@ void main(
         if (u_mix_ctrl.z < 0.5) {
             c = saturate(base * t1);
         } else if (u_mix_ctrl.z < 1.5) {
-            c = float4(saturate(base.rgb + t1.rgb * u_tev_c1.rgb), base.a * t1.a);
+            c = float4(saturate(base.rgb + t1.rgb), base.a * t1.a);
         } else {
             c = float4(saturate(lerp(base.rgb, t1.rgb, t1.a)), base.a);
         }

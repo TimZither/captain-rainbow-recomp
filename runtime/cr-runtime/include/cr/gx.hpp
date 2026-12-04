@@ -194,6 +194,28 @@ public:
     void set_max_tex_cache_bytes(size_t max_bytes) noexcept { max_tex_cache_bytes_ = max_bytes; }
     [[nodiscard]] size_t tex_cache_bytes() const noexcept { return tex_cache_bytes_; }
 
+    // Pin all textures decoded/accessed during an active render or upload pass so LRU eviction
+    // cannot invalidate raw DecodedTexture* pointers held by the renderer or GPU uploader.
+    void begin_cpu_tex_pin() const noexcept {
+        if (tex_pin_depth_++ == 0u) {
+            tex_pin_epoch_ = ++tex_lru_tick_;
+        }
+    }
+    void end_cpu_tex_pin() const {
+        if (tex_pin_depth_ > 0u && --tex_pin_depth_ == 0u) {
+            if (tex_cache_bytes_ > max_tex_cache_bytes_ || tex_cache_.size() >= 4096u) {
+                evict_cpu_tex_cache_if_needed(0u);
+            }
+        }
+    }
+    struct ScopedCpuTexPin {
+        const GxFifoProcessor& gx;
+        explicit ScopedCpuTexPin(const GxFifoProcessor& g) noexcept : gx(g) { gx.begin_cpu_tex_pin(); }
+        ~ScopedCpuTexPin() { gx.end_cpu_tex_pin(); }
+        ScopedCpuTexPin(const ScopedCpuTexPin&) = delete;
+        ScopedCpuTexPin& operator=(const ScopedCpuTexPin&) = delete;
+    };
+
     // Notify GX that guest RAM at [addr] was dynamically updated (e.g., OSFont dynamic glyph write).
     void notify_dynamic_tex_write(uint32_t addr) noexcept {
         ++dynamic_tex_gen_[addr];
@@ -316,6 +338,8 @@ private:
     mutable std::unordered_map<TextureKey, CachedCpuTexture, TextureKeyHash> tex_cache_;
     mutable size_t tex_cache_bytes_ = 0;
     mutable uint64_t tex_lru_tick_ = 0;
+    mutable uint32_t tex_pin_depth_ = 0;
+    mutable uint64_t tex_pin_epoch_ = 0;
     size_t max_tex_cache_bytes_ = 32u * 1024u * 1024u; // 32 MB LRU CPU decoded texture budget
 };
 

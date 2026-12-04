@@ -586,6 +586,8 @@ void GxFifoProcessor::handle_bp_reg(uint8_t reg, uint32_t val) {
             if (clear_after) {
                 std::memcpy(next_frame_clear_color_, copy_clear, sizeof(copy_clear));
                 has_next_frame_clear_color_ = true;
+            } else {
+                has_next_frame_clear_color_ = false;
             }
             const uint32_t src_tl = bp_regs_[0x49u];
             const uint32_t src_wh = bp_regs_[0x4Au];
@@ -791,6 +793,9 @@ void GxFifoProcessor::evict_cpu_tex_cache_if_needed(size_t incoming_bytes) const
     std::vector<std::pair<uint64_t, TextureKey>> order;
     order.reserve(tex_cache_.size());
     for (const auto& [k, entry] : tex_cache_) {
+        if (tex_pin_depth_ > 0u && entry.last_used >= tex_pin_epoch_) {
+            continue; // Pinned for active render/upload pass; never invalidate live raw pointers
+        }
         order.emplace_back(entry.last_used, k);
     }
     std::sort(order.begin(), order.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
@@ -824,8 +829,8 @@ const DecodedTexture* GxFifoProcessor::get_or_decode_texture(const TextureKey& k
         if (decode_gx_texture(mem_, key.addr, key.width, key.height, key.format,
                               tmem_.data(), key.tlut_off, key.tlut_fmt, it->second.tex.rgba8)) {
             it->second.tex.data_hash = data_hash;
-            tex_cache_bytes_ = (tex_cache_bytes_ - old_sz) + it->second.tex.rgba8.size();
         }
+        tex_cache_bytes_ = (tex_cache_bytes_ - old_sz) + it->second.tex.rgba8.size();
         return &it->second.tex;
     }
     DecodedTexture tex;

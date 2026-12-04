@@ -685,8 +685,8 @@ std::vector<SceneSpec> build_scenes(cr::Memory& mem) {
         s.max_mae = 5.0;
         s.frame = make_frame(frame_id++, 0.1f, 0.5f, 0.1f, 1.0f);
 
-        // Pass 1 (before copy): Draw 0 samples RAM texture at kSharedVa (4x4) on left half
-        push_rect(s.frame.vertices, -0.9f, -0.7f, -0.1f, 0.7f, -0.5f, -0.5f, 1.0f, 1.0f, 1.0f, 1.0f, 0u);
+        // Pass 1 (before copy): Draw 0 samples magenta RAM texture at kSharedVa tinted by cyan -> blue (0, 0, 204)
+        push_rect(s.frame.vertices, -0.9f, -0.7f, -0.1f, 0.7f, -0.5f, -0.5f, 0.0f, 1.0f, 1.0f, 1.0f, 0u);
         auto dc0 = make_dc(0u, 6u);
         dc0.tex_bound[0] = true;
         dc0.tex_keys[0] = cr::gx::TextureKey{kSharedVa, 4u, 4u, 6u, 0u, 0u, 0u};
@@ -699,7 +699,7 @@ std::vector<SceneSpec> build_scenes(cr::Memory& mem) {
         dc0.tev_stages[0].tex_coord = 0u;
         s.frame.draws.push_back(dc0);
 
-        // Copy EFB (left magenta + green bg) -> 4x4 texture at kSharedVa (NO clear after!)
+        // Copy EFB (left blue quad + green bg) -> 4x4 texture at kSharedVa (NO clear after!)
         cr::gx::EfbCopyOp op;
         op.draw_end = 1u;
         op.src_x = 0u;
@@ -714,7 +714,7 @@ std::vector<SceneSpec> build_scenes(cr::Memory& mem) {
         op.clear_after = false;
         s.frame.efb_copies.push_back(op);
 
-        // Pass 2 (after copy): Draw 1 samples newly copied 4x4 EFB texture at kSharedVa on right half
+        // Pass 2 (after copy): Draw 1 samples newly copied 4x4 EFB texture at kSharedVa (blue, NOT magenta!)
         push_rect(s.frame.vertices, 0.1f, -0.7f, 0.9f, 0.7f, -0.5f, -0.5f, 1.0f, 1.0f, 1.0f, 1.0f, 0u);
         auto dc1 = make_dc(6u, 6u);
         dc1.tex_bound[0] = true;
@@ -729,8 +729,8 @@ std::vector<SceneSpec> build_scenes(cr::Memory& mem) {
         s.frame.draws.push_back(dc1);
 
         s.sw_sanity = [](const std::vector<uint8_t>& px) {
-            return px_near(px, 160u, 240u, 255, 0, 204, 10) &&  // left = original magenta RAM tex
-                   px_near(px, 480u, 240u, 255, 0, 204, 40);    // right = EFB copy of left half
+            return px_near(px, 160u, 240u, 0, 0, 204, 10) &&   // left = magenta RAM tex * cyan
+                   px_near(px, 480u, 240u, 0, 0, 204, 40);     // right = EFB copy (blue, proves EFB replaced magenta RAM!)
         };
         scenes.push_back(std::move(s));
     }

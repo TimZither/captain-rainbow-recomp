@@ -71,7 +71,7 @@ bool DolImage::load_from_bytes(const std::vector<uint8_t>& raw, std::string& err
         if (text_size[i] == 0) {
             continue;
         }
-        if (static_cast<uint64_t>(text_addr[i]) + text_size[i] > 0x100000000ull) {
+        if (static_cast<uint64_t>(text_addr[i]) + text_size[i] >= 0x100000000ull) {
             text_sections_.clear();
             data_sections_.clear();
             error_out = "Text section " + std::to_string(i) + " virtual address wraps 32-bit space";
@@ -99,7 +99,7 @@ bool DolImage::load_from_bytes(const std::vector<uint8_t>& raw, std::string& err
         if (data_size[i] == 0) {
             continue;
         }
-        if (static_cast<uint64_t>(data_addr[i]) + data_size[i] > 0x100000000ull) {
+        if (static_cast<uint64_t>(data_addr[i]) + data_size[i] >= 0x100000000ull) {
             text_sections_.clear();
             data_sections_.clear();
             error_out = "Data section " + std::to_string(i) + " virtual address wraps 32-bit space";

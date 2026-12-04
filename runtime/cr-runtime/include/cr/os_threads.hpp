@@ -123,8 +123,11 @@ public:
         };
         auto* p = new Payload{std::move(fn), std::make_tuple(std::forward<Args>(args)...)};
         auto entry = [](void* raw) {
-            std::unique_ptr<Payload> up(static_cast<Payload*>(raw));
-            std::apply(up->fn, std::move(up->args));
+            {
+                // Destroy Payload before sysThreadExit(0), which terminates without running stack destructors
+                std::unique_ptr<Payload> up(static_cast<Payload*>(raw));
+                std::apply(up->fn, std::move(up->args));
+            }
             sysThreadExit(0);
         };
         HostThread t;

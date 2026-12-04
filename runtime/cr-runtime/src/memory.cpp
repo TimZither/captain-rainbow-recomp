@@ -123,7 +123,8 @@ void free_demand_paged(uint8_t* ptr, size_t size, bool mapped) noexcept {
 
 void zero_demand_paged(uint8_t* ptr, size_t size, bool mapped) noexcept {
     if (!ptr) return;
-#if !defined(_WIN32) && !defined(CR_PLATFORM_PS3) && !defined(__lv2ppu__) && defined(MADV_DONTNEED)
+    // MADV_DONTNEED guarantees zero-fill-on-fault only on Linux; on macOS/BSD it is a hint that leaves pages intact.
+#if defined(__linux__) && defined(MADV_DONTNEED)
     if (mapped && madvise(ptr, size, MADV_DONTNEED) == 0) {
         return;
     }

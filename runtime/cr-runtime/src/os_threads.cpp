@@ -306,13 +306,21 @@ int32_t OsThreadScheduler::resume_thread(uint32_t thread_addr) {
         if (st.mem) st.mem->write32(thread_addr + 0x2CCu, static_cast<uint32_t>(gt->suspend_count));
     }
     if (gt->suspend_count == 0 && gt->state == State::Suspended) {
+        if (!gt->host_started && !gt->is_main) {
+            auto started = detail::HostThread::start(&OsThreadScheduler::worker_entry, state_, gt);
+            if (!started.joinable()) {
+                // Host thread creation failed (e.g. PS3 PPU thread exhaustion); avoid deadlocking scheduler
+                ++gt->suspend_count;
+                if (st.mem) st.mem->write32(thread_addr + 0x2CCu, static_cast<uint32_t>(gt->suspend_count));
+                std::fprintf(stderr, "[OSThread] Failed to spawn host thread for 0x%08X\n", thread_addr);
+                return prev_suspend;
+            }
+            gt->host_started = true;
+            gt->host_thread = std::move(started);
+        }
         gt->state = State::Ready;
         gt->ready_seq = ++st.seq_counter;
         if (st.mem) st.mem->write16(thread_addr + 0x2C8u, kOsStateReady);
-        if (!gt->host_started && !gt->is_main) {
-            gt->host_started = true;
-            gt->host_thread = detail::HostThread::start(&OsThreadScheduler::worker_entry, state_, gt);
-        }
         // Preempt if resumed thread has strictly higher priority than current
         const uint32_t my_addr = tls_thread_addr ? tls_thread_addr : st.active_thread_addr.load(std::memory_order_relaxed);
         auto cur_it = st.threads.find(my_addr);

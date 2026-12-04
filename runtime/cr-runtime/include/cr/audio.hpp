@@ -41,7 +41,7 @@ private:
     uint32_t ps3_port_ = 0;
     bool ps3_port_open_ = false;
     float* ps3_ring_base_ = nullptr;
-    volatile uint32_t* ps3_read_idx_ = nullptr;
+    volatile uint64_t* ps3_read_idx_ = nullptr;
     uint32_t ps3_num_blocks_ = 8;
     uint32_t ps3_write_block_ = 0;
     std::array<float, 256u * 2u> ps3_stage_{};

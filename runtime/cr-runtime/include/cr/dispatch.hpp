@@ -22,6 +22,7 @@ public:
     DispatchTable& operator=(DispatchTable&&) = delete;
 
     void configure_dense_range(uint32_t start_addr, uint32_t end_addr);
+    void clear();
     void register_fn(uint32_t addr, RecompFn fn);
     void register_hle(uint32_t addr, RecompFn fn);
     void set_trace_callback(TraceFn fn) noexcept { trace_fn_ = fn; }

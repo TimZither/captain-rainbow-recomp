@@ -561,14 +561,14 @@ inline int clip_tri_near(const gx::DrawVertex& v0, const gx::DrawVertex& v1, con
 
     const gx::DrawVertex tri[3] = {v0, v1, v2};
     gx::DrawVertex tmp[5];
-    const int n1 = clip_poly(tri, 3, tmp, [kMinW](const gx::DrawVertex& v) { return v.w - kMinW; });
+    const int n1 = clip_poly(tri, 3, tmp, [](const gx::DrawVertex& v) { return v.w - kMinW; });
     if (n1 < 3) return 0;
     gx::DrawVertex poly[6];
     const int n2 = clip_poly(tmp, n1, poly, [](const gx::DrawVertex& v) { return v.w + v.z; });
     if (n2 < 3) return 0;
 
     int tris = 0;
-    const int max_tris = std::min(n2 - 2, 2);
+    const int max_tris = std::min(n2 - 2, 3);
     for (int i = 0; i < max_tris; ++i) {
         out[i * 3 + 0] = poly[0];
         out[i * 3 + 1] = poly[i + 1];
@@ -820,16 +820,17 @@ void GxRenderer::shutdown() {
 }
 
 void GxRenderer::clear_software_targets(const float clear_col[4]) {
-    const uint8_t cr = static_cast<uint8_t>(std::clamp(clear_col[0], 0.0f, 1.0f) * 255.0f + 0.5f);
-    const uint8_t cg = static_cast<uint8_t>(std::clamp(clear_col[1], 0.0f, 1.0f) * 255.0f + 0.5f);
-    const uint8_t cb = static_cast<uint8_t>(std::clamp(clear_col[2], 0.0f, 1.0f) * 255.0f + 0.5f);
-    const uint8_t ca = static_cast<uint8_t>(std::clamp(clear_col[3], 0.0f, 1.0f) * 255.0f + 0.5f);
-    const uint32_t clear_rgba = static_cast<uint32_t>(cr) |
-                                (static_cast<uint32_t>(cg) << 8u) |
-                                (static_cast<uint32_t>(cb) << 16u) |
-                                (static_cast<uint32_t>(ca) << 24u);
-    auto* px32 = reinterpret_cast<uint32_t*>(sw_color_buf_.data());
-    std::fill_n(px32, static_cast<size_t>(efb_w_) * efb_h_, clear_rgba);
+    const uint8_t rgba[4] = {
+        static_cast<uint8_t>(std::clamp(clear_col[0], 0.0f, 1.0f) * 255.0f + 0.5f),
+        static_cast<uint8_t>(std::clamp(clear_col[1], 0.0f, 1.0f) * 255.0f + 0.5f),
+        static_cast<uint8_t>(std::clamp(clear_col[2], 0.0f, 1.0f) * 255.0f + 0.5f),
+        static_cast<uint8_t>(std::clamp(clear_col[3], 0.0f, 1.0f) * 255.0f + 0.5f),
+    };
+    const size_t px_count = static_cast<size_t>(efb_w_) * efb_h_;
+    uint8_t* dst = sw_color_buf_.data();
+    for (size_t i = 0; i < px_count; ++i) {
+        std::memcpy(dst + i * 4u, rgba, 4u);
+    }
     std::fill(depth_buf_.begin(), depth_buf_.end(), 1.0f);
 }
 
@@ -944,9 +945,10 @@ void GxRenderer::rasterize_draw(const gx::DrawVertex* verts,
         const auto& rv1 = tri_base[i + 1u];
         const auto& rv2 = tri_base[i + 2u];
 
-        gx::DrawVertex clipped[6];
+        gx::DrawVertex clipped[9];
         int num_tris = 1;
-        if (rv0.w < 0.01f || rv1.w < 0.01f || rv2.w < 0.01f) [[unlikely]] {
+        if (rv0.w < 0.01f || rv1.w < 0.01f || rv2.w < 0.01f ||
+            rv0.w + rv0.z < 0.0f || rv1.w + rv1.z < 0.0f || rv2.w + rv2.z < 0.0f) [[unlikely]] {
             if (rv0.w <= 0.0f && rv1.w <= 0.0f && rv2.w <= 0.0f) continue;
             num_tris = clip_tri_near(rv0, rv1, rv2, clipped);
             if (num_tris == 0) continue;
@@ -1224,8 +1226,11 @@ bool GxRenderer::render_and_present(const gx::FramePacket& frame, const gx::GxFi
     size_t draw_cursor = 0u;
     for (const auto& op : frame.efb_copies) {
         const size_t seg_end = std::min<size_t>(op.draw_end, frame.draws.size());
-        bind_draw_range_texs(draw_cursor, seg_end);
-        run_software_pass(draw_cursor, seg_end);
+        {
+            gx::GxFifoProcessor::ScopedCpuTexPin tex_pin(gx);
+            bind_draw_range_texs(draw_cursor, seg_end);
+            run_software_pass(draw_cursor, seg_end);
+        }
         capture_software_efb(op);
         draw_cursor = seg_end;
         if (op.clear_after) {
@@ -1233,6 +1238,7 @@ bool GxRenderer::render_and_present(const gx::FramePacket& frame, const gx::GxFi
         }
     }
     if (draw_cursor < frame.draws.size()) {
+        gx::GxFifoProcessor::ScopedCpuTexPin tex_pin(gx);
         bind_draw_range_texs(draw_cursor, frame.draws.size());
         run_software_pass(draw_cursor, frame.draws.size());
     }
@@ -1258,7 +1264,11 @@ bool GxRenderer::render_and_present(const gx::FramePacket& frame, const gx::GxFi
         }
     }
 
-#if !defined(CR_PLATFORM_PS3) && !defined(__lv2ppu__)
+#if defined(CR_PLATFORM_PS3) || defined(__lv2ppu__)
+    if (!cfg_.headless && !poll_sdl_events()) {
+        return false;
+    }
+#else
     if (!cfg_.headless && sdl_renderer_ && sdl_texture_) {
         if (!poll_sdl_events()) {
             return false;

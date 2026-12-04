@@ -279,6 +279,7 @@ void hle_nand_safe_open(PpcContext& ctx, Memory& mem) {
         f->active_path += ".tmp_" + std::to_string(tmp_id);
         f->staged = true;
         if (!copy_file_bytes(hp, f->active_path)) {
+            fs::remove(f->active_path, ec);
             ctx.r[3] = static_cast<uint32_t>(kNandResultAccess);
             return;
         }

@@ -88,10 +88,12 @@ bool AudioEngine::init(bool headless, std::string& error_out) {
         error_out = "PS3 audioGetPortConfig() failed";
         return false;
     }
+    static_assert(AUDIO_BLOCK_SAMPLES == 256u, "PS3 staging buffer assumes 256-sample libaudio blocks");
     ps3_port_ = port_num;
     ps3_port_open_ = true;
     ps3_ring_base_ = reinterpret_cast<float*>(static_cast<uintptr_t>(config.audioDataStart));
-    ps3_read_idx_ = reinterpret_cast<volatile uint32_t*>(static_cast<uintptr_t>(config.readIndex));
+    // PS3 libaudio config.readIndex points to a 64-bit big-endian block counter (u64*)
+    ps3_read_idx_ = reinterpret_cast<volatile uint64_t*>(static_cast<uintptr_t>(config.readIndex));
     ps3_num_blocks_ = (config.numBlocks > 0u) ? config.numBlocks : 8u;
     ps3_write_block_ = 0;
     ps3_stage_frames_ = 0;
@@ -101,7 +103,13 @@ bool AudioEngine::init(bool headless, std::string& error_out) {
     if (ps3_ring_base_) {
         std::memset(ps3_ring_base_, 0, static_cast<size_t>(ps3_num_blocks_) * AUDIO_BLOCK_SAMPLES * 2u * sizeof(float));
     }
-    audioPortStart(ps3_port_);
+    if (audioPortStart(ps3_port_) != 0) {
+        audioPortClose(ps3_port_);
+        ps3_port_open_ = false;
+        audioQuit();
+        error_out = "PS3 audioPortStart() failed";
+        return false;
+    }
     std::printf("[Audio] PS3 libaudio initialized (48000 Hz stereo float, 32->48 kHz resampler, %u blocks)\n",
                 ps3_num_blocks_);
     initialized_ = true;
@@ -229,7 +237,7 @@ void AudioEngine::mix_ax_to_guest_dma(Memory& mem, uint32_t dma_va, uint32_t dma
                 const uint32_t step = std::min<uint32_t>(ratio, 16u << 16u);
 
                 bool stopped = false;
-                bool end_reached = false;
+                bool end_reached = (loop_flag == 0u && cur_addr > end_addr);
 
                 for (uint32_t s = 0; s < frames; ++s) {
                     const uint64_t next_frac = static_cast<uint64_t>(frac) + step;
@@ -251,9 +259,11 @@ void AudioEngine::mix_ax_to_guest_dma(Memory& mem, uint32_t dma_va, uint32_t dma
                                 pred_scale = mem.read8(phys_to_va((cur_addr & ~15u) >> 1u));
                                 const uint32_t skip = 2u - nib_in_frame;
                                 if (cur_addr + skip > end_addr) {
-                                    if (loop_flag != 0u && loop_addr <= end_addr) {
+                                    const uint32_t loop_nib = loop_addr & 15u;
+                                    const uint32_t loop_skip = (loop_nib < 2u) ? (2u - loop_nib) : 0u;
+                                    if (loop_flag != 0u && static_cast<uint64_t>(loop_addr) + loop_skip <= end_addr) {
                                         cur_addr = loop_addr;
-                                        if ((loop_addr & 15u) >= 2u) {
+                                        if (loop_nib >= 2u) {
                                             pred_scale = mem.read16(pb + 0xB4u);
                                         }
                                         yn1 = static_cast<int16_t>(mem.read16(pb + 0xB6u));
@@ -287,6 +297,9 @@ void AudioEngine::mix_ax_to_guest_dma(Memory& mem, uint32_t dma_va, uint32_t dma
                                     yn2 = static_cast<int16_t>(mem.read16(pb + 0xB8u));
                                 }
                             } else {
+                                if (end_addr != 0xFFFFFFFFu) {
+                                    cur_addr = end_addr + 1u;
+                                }
                                 end_reached = true;
                             }
                         } else {
@@ -362,7 +375,7 @@ void AudioEngine::submit_guest_dma(const Memory& mem, uint32_t dma_va, uint32_t 
     constexpr double kStep = 32000.0 / 48000.0;
     auto flush_block = [&]() {
         if (ps3_read_idx_) {
-            const uint32_t cur_read = (*ps3_read_idx_) % ps3_num_blocks_;
+            const uint32_t cur_read = static_cast<uint32_t>((*ps3_read_idx_) % static_cast<uint64_t>(ps3_num_blocks_));
             if (ps3_write_block_ == cur_read) {
                 ps3_write_block_ = (cur_read + 1u) % ps3_num_blocks_;
             }

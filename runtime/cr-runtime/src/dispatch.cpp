@@ -64,7 +64,17 @@ void DispatchTable::register_fn(uint32_t addr, RecompFn fn) {
     sparse_.try_emplace(addr, fn);
 }
 
+void DispatchTable::clear() {
+    configure_dense_range(0u, 0u);
+    sparse_.clear();
+    hle_sparse_.clear();
+    trace_fn_ = nullptr;
+}
+
 void DispatchTable::register_hle(uint32_t addr, RecompFn fn) {
+    if (!fn) {
+        return;
+    }
     hle_sparse_[addr] = fn;
     if (addr >= dense_start_ && addr < dense_end_ && ((addr - dense_start_) & 3u) == 0u) {
         const size_t idx = (addr - dense_start_) >> 2u;

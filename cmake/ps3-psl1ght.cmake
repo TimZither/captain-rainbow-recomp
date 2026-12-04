@@ -42,9 +42,15 @@ set(CMAKE_RANLIB       "${CR_PS3_PPU_BIN}/powerpc64-ps3-elf-ranlib" CACHE FILEPA
 set(CMAKE_OBJCOPY      "${CR_PS3_PPU_BIN}/powerpc64-ps3-elf-objcopy" CACHE FILEPATH "PS3 PPU objcopy")
 set(CMAKE_STRIP        "${CR_PS3_PPU_BIN}/powerpc64-ps3-elf-strip" CACHE FILEPATH "PS3 PPU strip")
 
-set(CR_CGCOMP_EXECUTABLE     "${CR_PS3_HOST_BIN}/cgcomp"     CACHE FILEPATH "PSL1GHT RSX Cg shader compiler")
-set(CR_SPRXLINKER_EXECUTABLE "${CR_PS3_HOST_BIN}/sprxlinker" CACHE FILEPATH "PSL1GHT SPRX linker")
-set(CR_MAKE_SELF_EXECUTABLE  "${CR_PS3_HOST_BIN}/make_self"  CACHE FILEPATH "PSL1GHT SELF packager")
+if(EXISTS "${CR_PS3_HOST_BIN}/cgcomp")
+    set(CR_CGCOMP_EXECUTABLE "${CR_PS3_HOST_BIN}/cgcomp" CACHE FILEPATH "PSL1GHT RSX Cg shader compiler")
+endif()
+if(EXISTS "${CR_PS3_HOST_BIN}/sprxlinker")
+    set(CR_SPRXLINKER_EXECUTABLE "${CR_PS3_HOST_BIN}/sprxlinker" CACHE FILEPATH "PSL1GHT SPRX linker")
+endif()
+if(EXISTS "${CR_PS3_HOST_BIN}/make_self")
+    set(CR_MAKE_SELF_EXECUTABLE "${CR_PS3_HOST_BIN}/make_self" CACHE FILEPATH "PSL1GHT SELF packager")
+endif()
 
 set(CMAKE_FIND_ROOT_PATH
     "${PS3DEV}/ppu"
