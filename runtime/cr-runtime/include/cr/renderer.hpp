@@ -1,0 +1,110 @@
+#pragma once
+
+#include <condition_variable>
+#include <cstdint>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <thread>
+#include <vector>
+
+#include "cr/gx.hpp"
+
+struct SDL_Window;
+struct SDL_Renderer;
+struct SDL_Texture;
+struct SDL_Gamepad;
+
+namespace cr {
+
+class GpuBackend;
+
+struct RendererConfig {
+    bool headless = false;
+    bool force_render = false;      // Rasterize every frame even in headless mode (for --bench)
+    uint32_t force_render_from = 0; // Start forced rendering at this frame index
+    bool use_gpu = true;            // Use SDL3 GPU (Metal/D3D12/Vulkan) when available
+    int window_width = 1280;
+    int window_height = 960;
+    uint32_t render_scale = 1; // 1 = 640x480, 2 = 1280x960, etc.
+    uint32_t dump_frame = 0;   // 0 = disabled
+    std::string dump_path;
+};
+
+struct InputState {
+    uint32_t buttons = 0;    // WPAD button mask
+    float stick_x = 0.0f;    // Nunchuk stick [-1, 1]
+    float stick_y = 0.0f;
+    float ir_x = 0.0f;       // Wii Remote IR pointer [-1, 1]
+    float ir_y = 0.0f;
+    bool ir_valid = true;
+    bool shake = false;
+};
+
+class GxRenderer {
+public:
+    GxRenderer();
+    ~GxRenderer();
+
+    GxRenderer(const GxRenderer&) = delete;
+    GxRenderer& operator=(const GxRenderer&) = delete;
+
+    bool init(const RendererConfig& cfg, std::string& error_out);
+    void shutdown();
+
+    // Rasterize a FramePacket and present via SDL3 GPU or multi-threaded software fallback.
+    // Returns false if the user closed the window or pressed Escape.
+    bool render_and_present(const gx::FramePacket& frame, const gx::GxFifoProcessor& gx);
+
+    [[nodiscard]] bool save_ppm(const std::string& path) const;
+    [[nodiscard]] InputState poll_input() const noexcept { return input_; }
+    [[nodiscard]] uint32_t width() const noexcept { return fb_w_; }
+    [[nodiscard]] uint32_t height() const noexcept { return fb_h_; }
+    [[nodiscard]] double last_render_ms() const noexcept { return last_render_ms_; }
+
+private:
+    void start_worker_pool(uint32_t num_threads);
+    void stop_worker_pool();
+    void render_software_band(int band_y0, int band_y1);
+    void rasterize_draw(const gx::DrawVertex* verts,
+                        const gx::DrawCall& dc,
+                        const gx::DecodedTexture* const texs[8],
+                        int band_y0,
+                        int band_y1);
+    bool poll_sdl_events();
+    void update_input_from_sdl();
+
+    RendererConfig cfg_;
+    uint32_t fb_w_ = 640;
+    uint32_t fb_h_ = 480;
+    std::vector<uint8_t> color_buf_; // RGBA8
+    std::vector<float> depth_buf_;   // [0..1]
+    InputState input_;
+
+    // Persistent worker thread pool for zero-overhead parallel band rasterization
+    std::vector<std::thread> pool_threads_;
+    std::mutex pool_mtx_;
+    std::condition_variable pool_cv_;
+    std::condition_variable pool_done_cv_;
+    uint64_t pool_gen_ = 0;
+    uint32_t pool_active_ = 0;
+    bool pool_stop_ = false;
+    const gx::FramePacket* cur_frame_ = nullptr;
+    std::vector<std::array<const gx::DecodedTexture*, 8>> cur_draw_texs_;
+
+    SDL_Window* window_ = nullptr;
+    SDL_Renderer* sdl_renderer_ = nullptr;
+    SDL_Texture* sdl_texture_ = nullptr;
+    SDL_Gamepad* gamepad_ = nullptr;
+    std::unique_ptr<GpuBackend> gpu_;
+    float gp_ir_x_ = 0.0f;
+    float gp_ir_y_ = 0.0f;
+    float last_mouse_x_ = -1.0f;
+    float last_mouse_y_ = -1.0f;
+    bool use_gp_ir_ = false;
+    double last_render_ms_ = 0.0;
+    bool sdl_video_inited_ = false;
+    bool initialized_ = false;
+};
+
+} // namespace cr

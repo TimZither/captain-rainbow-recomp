@@ -1,0 +1,61 @@
+# Build and generated outputs
+build/
+out/
+dist/
+generated/
+cmake-build-*/
+compile_commands.json
+
+# Generated recompiled game code (derived from user's disc)
+recomp_unit_*.cpp
+recomp_decls.hpp
+recomp_register.cpp
+analysis_report.json
+
+# Copyrighted Wii disc images, extracted dumps, assets, and keys
+extracted/
+DATA/
+disc/
+*.iso
+*.wbfs
+*.rvz
+*.gcz
+*.wia
+*.ciso
+*.dol
+*.rel
+*.elf
+*.rso
+*.sel
+*.wad
+*.tmd
+*.tik
+*.cert
+*.bnr
+*.bin
+*.brres
+*.brstm
+*.brsar
+*.brlyt
+*.brlan
+*.tpl
+*.thp
+*.arc
+*.szs
+*.key
+keys.txt
+common-key*
+
+# Runtime saves and frame dumps
+saves/
+CR_SKIP*
+*.ppm
+*.bmp
+
+# OS and IDE files
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+*.swp
+*~

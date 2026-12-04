@@ -1,0 +1,288 @@
+#include "cr/audio.hpp"
+
+#include <algorithm>
+#include <array>
+#include <cstdio>
+#include <cstring>
+
+#include <SDL3/SDL.h>
+
+namespace cr {
+
+namespace {
+
+constexpr uint32_t kSamplesPerTick = 96u; // 3ms @ 32 kHz
+constexpr uint32_t kAxPbStride = 320u;    // sizeof(AXPBWii) = 0x140
+
+inline int16_t clamp_s16(int64_t v) noexcept {
+    return static_cast<int16_t>(std::clamp<int64_t>(v, -32768, 32767));
+}
+
+inline uint32_t phys_to_va(uint32_t phys) noexcept {
+    return 0x80000000u | (phys & 0x1FFFFFFFu);
+}
+
+// Decode a single GC/Wii 4-bit DSP-ADPCM data nibble (nibble index 2..15 within an 8-byte frame).
+inline int16_t decode_adpcm_nibble(const Memory& mem,
+                                   uint32_t nibble_addr,
+                                   const int16_t coefs[16],
+                                   uint16_t pred_scale,
+                                   int16_t& yn1,
+                                   int16_t& yn2) noexcept {
+    const uint8_t byte = mem.read8(phys_to_va(nibble_addr >> 1u));
+    int64_t nib = (nibble_addr & 1u) ? (byte & 0xFu) : (byte >> 4u);
+    if (nib >= 8) nib -= 16;
+
+    const int64_t scale = int64_t{1} << (pred_scale & 0xFu);
+    const uint32_t pred_idx = (pred_scale >> 4u) & 7u;
+    const int64_t c1 = coefs[pred_idx * 2u];
+    const int64_t c2 = coefs[pred_idx * 2u + 1u];
+
+    const int64_t val = (((nib * scale) << 11) + 1024 + (c1 * yn1 + c2 * yn2)) >> 11;
+    const int16_t s = clamp_s16(val);
+    yn2 = yn1;
+    yn1 = s;
+    return s;
+}
+
+} // namespace
+
+AudioEngine::~AudioEngine() {
+    shutdown();
+}
+
+bool AudioEngine::init(bool headless, std::string& error_out) {
+    shutdown();
+    headless_ = headless;
+    if (headless_) {
+        initialized_ = true;
+        return true;
+    }
+
+    if (!SDL_WasInit(SDL_INIT_AUDIO)) {
+        if (!SDL_InitSubSystem(SDL_INIT_AUDIO)) {
+            error_out = std::string("SDL_InitSubSystem(AUDIO) failed: ") + SDL_GetError();
+            return false;
+        }
+    }
+
+    SDL_AudioSpec spec{};
+    spec.format = SDL_AUDIO_S16;
+    spec.channels = 2;
+    spec.freq = 32000;
+
+    stream_ = SDL_OpenAudioDeviceStream(SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK, &spec, nullptr, nullptr);
+    if (!stream_) {
+        error_out = std::string("SDL_OpenAudioDeviceStream failed: ") + SDL_GetError();
+        return false;
+    }
+
+    // Pre-prime 50ms of silence (1600 stereo frames) as a jitter cushion for Dynamic Rate Control
+    std::array<int16_t, 1600u * 2u> silence{};
+    SDL_PutAudioStreamData(stream_, silence.data(), static_cast<int>(silence.size() * sizeof(int16_t)));
+
+    SDL_ResumeAudioStreamDevice(stream_);
+    std::printf("[Audio] SDL3 audio stream initialized (32000 Hz stereo S16)\n");
+    initialized_ = true;
+    return true;
+}
+
+void AudioEngine::shutdown() {
+    if (stream_) {
+        SDL_DestroyAudioStream(stream_);
+        stream_ = nullptr;
+    }
+    initialized_ = false;
+    last_active_voices_ = 0;
+    total_frames_ = 0;
+}
+
+void AudioEngine::mix_ax_to_guest_dma(Memory& mem, uint32_t dma_va, uint32_t dma_bytes) {
+    const uint32_t total_frames = dma_bytes / 4u;
+    if (total_frames == 0u || !mem.translate_range(dma_va, static_cast<size_t>(total_frames) * 4u)) {
+        return;
+    }
+
+    // Read RVL SDK AXPB array pointer (r13 - 25144 = 0x80624C28) & voice count (r13 - 25132 = 0x80624C34)
+    const uint32_t pb_base = mem.read32(0x80624C28u);
+    const uint32_t max_voices = std::min<uint32_t>(mem.read32(0x80624C34u), 96u);
+    const bool valid_pbs = (max_voices > 0u) &&
+                           (mem.translate_range(pb_base, static_cast<size_t>(max_voices) * kAxPbStride) != nullptr);
+
+    std::array<int32_t, kSamplesPerTick> mix_l{};
+    std::array<int32_t, kSamplesPerTick> mix_r{};
+    uint32_t active = 0u;
+
+    for (uint32_t frame_off = 0u; frame_off < total_frames; frame_off += kSamplesPerTick) {
+        const uint32_t frames = std::min<uint32_t>(total_frames - frame_off, kSamplesPerTick);
+        mix_l.fill(0);
+        mix_r.fill(0);
+        active = 0u;
+
+        if (valid_pbs) {
+            for (uint32_t v = 0; v < max_voices; ++v) {
+                const uint32_t pb = pb_base + v * kAxPbStride;
+                const uint16_t running = mem.read16(pb + 0x10u);
+                if (running != 1u) {
+                    continue;
+                }
+                ++active;
+
+                // Volume mix gains & per-sample deltas (Wii AXPB: mix @ +0x14, ve @ +0x6A; 0x8000 = 1.0)
+                int32_t v_l = std::clamp<int32_t>(static_cast<int32_t>(mem.read16(pb + 0x14u)), 0, 0x8000);
+                const int32_t v_dl = static_cast<int16_t>(mem.read16(pb + 0x16u));
+                int32_t v_r = std::clamp<int32_t>(static_cast<int32_t>(mem.read16(pb + 0x18u)), 0, 0x8000);
+                const int32_t v_dr = static_cast<int16_t>(mem.read16(pb + 0x1Au));
+
+                int32_t ve_cur = std::clamp<int32_t>(static_cast<int32_t>(mem.read16(pb + 0x6Au)), 0, 0x7FFF);
+                const int32_t ve_delta = static_cast<int16_t>(mem.read16(pb + 0x6Cu));
+
+                // Address block @ +0x6E (verified from __AXSyncPBs at 0x8026F4E0)
+                const uint16_t loop_flag = mem.read16(pb + 0x6Eu);
+                const uint16_t format = mem.read16(pb + 0x70u);
+                const uint32_t loop_addr = mem.read32(pb + 0x72u);
+                const uint32_t end_addr = mem.read32(pb + 0x76u);
+                uint32_t cur_addr = mem.read32(pb + 0x7Au);
+
+                // ADPCM state @ +0x7E
+                int16_t coefs[16] = {};
+                if (format == 0u) {
+                    for (int c = 0; c < 16; ++c) {
+                        coefs[c] = static_cast<int16_t>(mem.read16(pb + 0x7Eu + static_cast<uint32_t>(c) * 2u));
+                    }
+                }
+                uint16_t pred_scale = mem.read16(pb + 0xA0u);
+                int16_t yn1 = static_cast<int16_t>(mem.read16(pb + 0xA2u));
+                int16_t yn2 = static_cast<int16_t>(mem.read16(pb + 0xA4u));
+
+                // SRC ratio (16.16 fixed-point) @ +0xA6, frac @ +0xAA, history @ +0xAC/+0xAE
+                const uint32_t ratio = mem.read32(pb + 0xA6u);
+                uint32_t frac = mem.read16(pb + 0xAAu);
+                int16_t prev_sample = static_cast<int16_t>(mem.read16(pb + 0xACu));
+                int16_t cur_sample = static_cast<int16_t>(mem.read16(pb + 0xAEu));
+                // Clamp step to <= 16x speed so corrupt ratios cannot overflow or stall
+                const uint32_t step = (ratio == 0u) ? 0x10000u : std::min<uint32_t>(ratio, 16u << 16u);
+
+                bool stopped = false;
+
+                for (uint32_t s = 0; s < frames; ++s) {
+                    const uint64_t next_frac = static_cast<uint64_t>(frac) + step;
+                    uint32_t adv = static_cast<uint32_t>(next_frac >> 16u);
+                    frac = static_cast<uint32_t>(next_frac & 0xFFFFu);
+
+                    while (adv > 0u && !stopped) {
+                        prev_sample = cur_sample;
+                        if (format == 0u) { // 4-bit DSP-ADPCM (addresses are in nibbles, end_addr inclusive)
+                            if ((cur_addr & 15u) == 0u) {
+                                pred_scale = mem.read8(phys_to_va(cur_addr >> 1u));
+                                cur_addr += 2u;
+                            }
+                            cur_sample = decode_adpcm_nibble(mem, cur_addr, coefs, pred_scale, yn1, yn2);
+                        } else if (format == 10u) { // PCM16 (addresses in 16-bit samples, end_addr inclusive)
+                            cur_sample = static_cast<int16_t>(mem.read16(phys_to_va(cur_addr * 2u)));
+                        } else if (format == 25u) { // PCM8 (addresses in bytes, end_addr inclusive)
+                            cur_sample = static_cast<int16_t>(static_cast<int8_t>(mem.read8(phys_to_va(cur_addr))) << 8);
+                        } else {
+                            stopped = true;
+                            break;
+                        }
+
+                        if (cur_addr >= end_addr) {
+                            if (loop_flag != 0u && loop_addr <= end_addr) {
+                                cur_addr = loop_addr;
+                                if (format == 0u) {
+                                    if ((loop_addr & 15u) != 0u) {
+                                        pred_scale = mem.read16(pb + 0xB4u);
+                                    }
+                                    yn1 = static_cast<int16_t>(mem.read16(pb + 0xB6u));
+                                    yn2 = static_cast<int16_t>(mem.read16(pb + 0xB8u));
+                                }
+                            } else {
+                                stopped = true;
+                                break;
+                            }
+                        } else {
+                            ++cur_addr;
+                        }
+                        --adv;
+                    }
+
+                    if (!stopped && ve_cur > 0) {
+                        // Linear interpolation between prev_sample and cur_sample
+                        const int64_t interp = static_cast<int64_t>(prev_sample) +
+                                               (((static_cast<int64_t>(cur_sample) - static_cast<int64_t>(prev_sample)) *
+                                                 static_cast<int64_t>(frac)) >> 16);
+                        const int64_t g_l = (static_cast<int64_t>(v_l) * ve_cur) >> 15;
+                        const int64_t g_r = (static_cast<int64_t>(v_r) * ve_cur) >> 15;
+                        mix_l[s] += static_cast<int32_t>((interp * g_l) >> 15);
+                        mix_r[s] += static_cast<int32_t>((interp * g_r) >> 15);
+                    }
+
+                    ve_cur = std::clamp(ve_cur + ve_delta, 0, 0x7FFF);
+                    v_l = std::clamp(v_l + v_dl, 0, 0x8000);
+                    v_r = std::clamp(v_r + v_dr, 0, 0x8000);
+                }
+
+                // Write updated playback cursor, envelopes & SRC state back to guest AXPB
+                mem.write16(pb + 0x14u, static_cast<uint16_t>(v_l));
+                mem.write16(pb + 0x18u, static_cast<uint16_t>(v_r));
+                mem.write16(pb + 0x6Au, static_cast<uint16_t>(ve_cur));
+                mem.write32(pb + 0x7Au, cur_addr);
+                mem.write16(pb + 0xA0u, pred_scale);
+                mem.write16(pb + 0xA2u, static_cast<uint16_t>(yn1));
+                mem.write16(pb + 0xA4u, static_cast<uint16_t>(yn2));
+                mem.write16(pb + 0xAAu, static_cast<uint16_t>(frac));
+                mem.write16(pb + 0xACu, static_cast<uint16_t>(prev_sample));
+                mem.write16(pb + 0xAEu, static_cast<uint16_t>(cur_sample));
+                if (stopped) {
+                    mem.write16(pb + 0x10u, 0u); // Stop voice
+                }
+            }
+        }
+
+        // Write big-endian S16 stereo samples into guest AI DMA buffer
+        const uint32_t out_va = dma_va + frame_off * 4u;
+        for (uint32_t s = 0; s < frames; ++s) {
+            mem.write16(out_va + s * 4u + 0u, static_cast<uint16_t>(clamp_s16(mix_l[s])));
+            mem.write16(out_va + s * 4u + 2u, static_cast<uint16_t>(clamp_s16(mix_r[s])));
+        }
+    }
+
+    last_active_voices_ = active;
+    ++total_frames_;
+}
+
+void AudioEngine::submit_guest_dma(const Memory& mem, uint32_t dma_va, uint32_t dma_bytes) {
+    if (!initialized_ || headless_ || !stream_) {
+        return;
+    }
+    const uint32_t total_samples = dma_bytes / 2u;
+    if (total_samples == 0u || !mem.translate_range(dma_va, static_cast<size_t>(total_samples) * 2u)) {
+        return;
+    }
+
+    const int queued = SDL_GetAudioStreamQueued(stream_);
+    if (queued < 0) {
+        return;
+    }
+    // Guard against unbounded latency if the OS paused the app (e.g. window drag)
+    if (queued > 32000 * 4 / 5) { // > 200ms queued
+        return;
+    }
+    // Dynamic Rate Control (DRC): gently match playback rate (+/-2%) to keep ~50ms queued
+    constexpr float kTargetBytes = 6400.0f; // 50ms @ 32 kHz stereo S16
+    const float err = (static_cast<float>(queued) - kTargetBytes) / kTargetBytes;
+    const float freq_ratio = std::clamp(1.0f + err * 0.02f, 0.98f, 1.02f);
+    SDL_SetAudioStreamFrequencyRatio(stream_, freq_ratio);
+
+    std::array<int16_t, kSamplesPerTick * 2u> host_pcm{};
+    for (uint32_t off = 0u; off < total_samples; off += kSamplesPerTick * 2u) {
+        const uint32_t count = std::min<uint32_t>(total_samples - off, kSamplesPerTick * 2u);
+        for (uint32_t i = 0; i < count; ++i) {
+            host_pcm[i] = static_cast<int16_t>(mem.read16(dma_va + (off + i) * 2u));
+        }
+        SDL_PutAudioStreamData(stream_, host_pcm.data(), static_cast<int>(count * sizeof(int16_t)));
+    }
+}
+
+} // namespace cr
