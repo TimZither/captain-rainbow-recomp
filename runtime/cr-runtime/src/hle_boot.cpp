@@ -661,6 +661,22 @@ void hle_sc_init(PpcContext&, Memory&) {
     std::printf("[HLE] SCInit()\n");
 }
 
+void hle_sc_get_aspect_ratio(PpcContext& ctx, Memory&) {
+    ctx.r[3] = RuntimeState::instance().config.renderer.widescreen ? 1u : 0u; // 0=4:3, 1=16:9
+}
+
+void hle_sc_get_language(PpcContext& ctx, Memory&) {
+    ctx.r[3] = 0u; // SC_LANG_JAPANESE (R7CJ01 native region)
+}
+
+void hle_sc_get_progressive_mode(PpcContext& ctx, Memory&) {
+    ctx.r[3] = 1u; // SC_PROGRESSIVE (480p)
+}
+
+void hle_sc_get_sound_mode(PpcContext& ctx, Memory&) {
+    ctx.r[3] = 1u; // SC_SOUND_MODE_STEREO
+}
+
 void hle_wpad_init(PpcContext&, Memory&) {
     std::printf("[HLE] WPADInit()\n");
 }
@@ -1011,7 +1027,11 @@ void install_r7cj01_hooks(DispatchTable& table, Memory& mem, const WiiBootImage&
     table.register_hle(0x80272CC8u, &hle_noop_ret0);            // __DSP_boot_task (skip physical DSP ucode boot)
     table.register_hle(0x8027CE60u, &hle_write_uart_n);         // WriteUARTN (OSReport/OSPanic console!)
     install_nand_hooks(table, cfg.nand_dir.empty() ? "saves/R7CJ01" : cfg.nand_dir); // Host-filesystem NAND save persistence
-    table.register_hle(0x80283C60u, &hle_sc_init);              // SCInit
+    table.register_hle(0x80283C60u, &hle_sc_init);                 // SCInit
+    table.register_hle(0x80285408u, &hle_sc_get_aspect_ratio);     // SCGetAspectRatio
+    table.register_hle(0x802854DCu, &hle_sc_get_language);         // SCGetLanguage
+    table.register_hle(0x80285548u, &hle_sc_get_progressive_mode); // SCGetProgressiveMode
+    table.register_hle(0x802855F0u, &hle_sc_get_sound_mode);       // SCGetSoundMode
     table.register_hle(0x802B6050u, &hle_wpad_init);            // WPADInit internal
     table.register_hle(0x802B6260u, &hle_wpad_init);            // WPADInit (skips Broadcom BT WUDInit)
     table.register_hle(0x802B759Cu, &hle_wpad_probe);                // WPADProbe

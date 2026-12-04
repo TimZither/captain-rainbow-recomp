@@ -35,6 +35,7 @@ private:
     bool headless_ = true;
     bool initialized_ = false;
     SDL_AudioStream* stream_ = nullptr;
+    float drc_ratio_ = 1.0f;
     uint64_t total_frames_ = 0;
     uint32_t last_active_voices_ = 0;
 };

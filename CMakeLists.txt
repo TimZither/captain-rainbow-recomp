@@ -17,7 +17,7 @@ if(MSVC)
     add_compile_options(/utf-8)
 endif()
 
-if(CMAKE_CXX_COMPILER_ID STREQUAL "Clang" AND NOT MSVC)
+if(CMAKE_CXX_COMPILER_ID STREQUAL "Clang" AND NOT MSVC AND NOT APPLE)
     find_program(CR_LLD_EXECUTABLE NAMES lld ld.lld)
     if(CR_LLD_EXECUTABLE)
         add_link_options(-fuse-ld=lld)

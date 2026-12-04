@@ -15,7 +15,7 @@ It takes a **legally acquired, user-extracted decrypted Wii `DATA/` dump** (vani
 - **Native Wii Runtime & HLE (`cr-runtime`)**
   - **Memory & FST:** Full Wii MEM1 (24 MB) + MEM2 (64 MB) + Locked Cache + DVD FST host-file streaming.
   - **OS Threads:** Cooperative Wii `OSThread` / `OSThreadQueue` scheduler running THP video & NW4R audio worker threads natively.
-  - **GX Graphics Pipeline:** Full GX FIFO/Display-List parser, 16-stage GX TEV color/alpha combiner, 8 hardware lights, frustum & backface culling, state-based draw batching, all Wii tiled texture formats (`I4/I8/IA4/IA8/RGB565/RGB5A3/RGBA8/CI4/CI8/CMPR`), hardware **SDL3 GPU (Metal)** backend on macOS with automatic multi-threaded software fallback, and HD resolution scaling (`--scale 1..4`).
+  - **GX Graphics Pipeline:** Full GX FIFO/Display-List parser, 16-stage GX TEV color/alpha combiner, hardware GX fog, `GXCopyTex` EFB-to-texture passes, 8 hardware lights, frustum & backface culling, state-based draw batching, all Wii tiled texture formats (`I4/I8/IA4/IA8/RGB565/RGB5A3/RGBA8/CI4/CI8/CMPR`), cross-platform **SDL3 GPU** backend (**Metal** on macOS, **D3D12** on Windows, **Vulkan SPIR-V** on Linux/Windows) with automatic multi-threaded software fallback, aspect-ratio preserving presentation (4:3 / `--widescreen` 16:9), and HD resolution scaling (`--scale 1..4`).
   - **AX/AI Audio Engine:** Software Wii `AXPB` voice mixer (4-bit DSP-ADPCM, PCM16, PCM8, pitch resampling, looping, volume envelopes) + `.brstm` streaming over SDL3 Audio (32 kHz stereo).
   - **NAND Saves:** Host-filesystem persistence for `CR_SKIP(0..2)` and `banner.bin` in `--save-dir`.
   - **Input:** Native Wii Remote + Nunchuk (`WPAD` / `KPAD`) mapped to **Mouse + Keyboard** and **SDL3 Gamepads** (Xbox, PlayStation, Switch Pro, etc.).
@@ -48,7 +48,7 @@ Using Dolphin Emulator (GUI or `DolphinTool` CLI):
 ### 2. Build Tools
 - **CMake 3.24+**, **Ninja** (recommended), and a **C++20 compiler**:
   - **macOS:** `xcode-select --install && brew install cmake ninja sdl3`
-  - **Linux (Ubuntu/Debian):** `sudo apt install build-essential cmake ninja-build git libsdl3-dev` *(if `libsdl3-dev` is unavailable on your distro, CMake automatically fetches SDL3 via `FetchContent`)*
+  - **Linux (Ubuntu/Debian):** `sudo apt install build-essential cmake ninja-build git glslang-tools libsdl3-dev` *(installing `glslang-tools` enables hardware Vulkan SPIR-V shaders; if `libsdl3-dev` is unavailable on your distro, CMake automatically fetches SDL3 via `FetchContent`)*
   - **Windows (Option A — WinLibs Clang/MinGW, no admin required):**
     ```powershell
     winget install BrechtSanders.WinLibs.POSIX.UCRT.LLVM
@@ -122,6 +122,7 @@ ctest --preset windows-clang
 cr-player --data <extracted/DATA> [options]
   --save-dir <dir>    Directory for NAND save files (default: saves/R7CJ01)
   --scale <1..4>      Internal render resolution multiplier (1=640x480, 2=1280x960, ...)
+  --widescreen        Enable 16:9 widescreen mode (default: 4:3 letterboxed/pillarboxed)
   --software          Force multi-threaded software rasterizer instead of hardware GPU
   --headless          Run without opening an SDL window (for automated testing)
   --bench             Render every frame in --headless mode (for throughput benchmarking)

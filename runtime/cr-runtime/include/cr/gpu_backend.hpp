@@ -16,7 +16,8 @@ public:
     virtual ~GpuBackend() = default;
 
     // Initialize GPU device (window may be nullptr for headless offscreen GPU rendering/benchmarking).
-    virtual bool init(SDL_Window* window, uint32_t fb_w, uint32_t fb_h, uint32_t scale, std::string& error_out) = 0;
+    virtual bool init(SDL_Window* window, uint32_t fb_w, uint32_t fb_h, uint32_t scale,
+                      bool widescreen, std::string& error_out) = 0;
     virtual void shutdown() = 0;
 
     // Render frame on GPU; if readback_rgba is non-null, download RGBA8 pixels into it (for --dump-frame).
@@ -27,7 +28,8 @@ public:
     [[nodiscard]] virtual const char* backend_name() const noexcept = 0;
 };
 
-// Creates an SDL3 GPU backend (Metal MSL on macOS; returns nullptr if unavailable so caller falls back to software).
+// Creates a cross-platform SDL3 GPU backend (Metal MSL on macOS, D3D12 DXBC on Windows, Vulkan SPIR-V on Linux/Windows;
+// returns nullptr if unavailable so caller falls back to the multi-threaded software rasterizer).
 std::unique_ptr<GpuBackend> create_sdl_gpu_backend();
 
 } // namespace cr

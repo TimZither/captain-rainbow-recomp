@@ -6,6 +6,7 @@
 #include <mutex>
 #include <string>
 #include <thread>
+#include <unordered_map>
 #include <vector>
 
 #include "cr/gx.hpp"
@@ -24,6 +25,7 @@ struct RendererConfig {
     bool force_render = false;      // Rasterize every frame even in headless mode (for --bench)
     uint32_t force_render_from = 0; // Start forced rendering at this frame index
     bool use_gpu = true;            // Use SDL3 GPU (Metal/D3D12/Vulkan) when available
+    bool widescreen = false;        // 16:9 widescreen mode (default: 4:3)
     int window_width = 1280;
     int window_height = 960;
     uint32_t render_scale = 1; // 1 = 640x480, 2 = 1280x960, etc.
@@ -65,6 +67,9 @@ public:
 private:
     void start_worker_pool(uint32_t num_threads);
     void stop_worker_pool();
+    void clear_software_targets(const float clear_col[4]);
+    void run_software_pass(size_t draw_begin, size_t draw_end);
+    void capture_software_efb(const gx::EfbCopyOp& op);
     void render_software_band(int band_y0, int band_y1);
     void rasterize_draw(const gx::DrawVertex* verts,
                         const gx::DrawCall& dc,
@@ -90,7 +95,10 @@ private:
     uint32_t pool_active_ = 0;
     bool pool_stop_ = false;
     const gx::FramePacket* cur_frame_ = nullptr;
+    size_t cur_draw_begin_ = 0;
+    size_t cur_draw_end_ = 0;
     std::vector<std::array<const gx::DecodedTexture*, 8>> cur_draw_texs_;
+    std::unordered_map<uint32_t, gx::DecodedTexture> sw_efb_texs_;
 
     SDL_Window* window_ = nullptr;
     SDL_Renderer* sdl_renderer_ = nullptr;

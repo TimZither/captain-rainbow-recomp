@@ -93,6 +93,8 @@ void AudioEngine::shutdown() {
         stream_ = nullptr;
     }
     initialized_ = false;
+    headless_ = true;
+    drc_ratio_ = 1.0f;
     last_active_voices_ = 0;
     total_frames_ = 0;
 }
@@ -266,14 +268,15 @@ void AudioEngine::submit_guest_dma(const Memory& mem, uint32_t dma_va, uint32_t 
         return;
     }
     // Guard against unbounded latency if the OS paused the app (e.g. window drag)
-    if (queued > 32000 * 4 / 5) { // > 200ms queued
+    if (queued > 32000) { // > 250ms queued @ 32 kHz stereo S16 (128 KB/s)
         return;
     }
-    // Dynamic Rate Control (DRC): gently match playback rate (+/-2%) to keep ~50ms queued
+    // Smoothed Dynamic Rate Control (DRC): EMA-filtered ratio keeps ~50ms queued without pitch warble
     constexpr float kTargetBytes = 6400.0f; // 50ms @ 32 kHz stereo S16
-    const float err = (static_cast<float>(queued) - kTargetBytes) / kTargetBytes;
-    const float freq_ratio = std::clamp(1.0f + err * 0.02f, 0.98f, 1.02f);
-    SDL_SetAudioStreamFrequencyRatio(stream_, freq_ratio);
+    const float err = std::clamp((static_cast<float>(queued) - kTargetBytes) / kTargetBytes, -2.0f, 2.0f);
+    const float target_ratio = std::clamp(1.0f + err * 0.02f, 0.96f, 1.04f);
+    drc_ratio_ = drc_ratio_ * 0.90f + target_ratio * 0.10f;
+    SDL_SetAudioStreamFrequencyRatio(stream_, drc_ratio_);
 
     std::array<int16_t, kSamplesPerTick * 2u> host_pcm{};
     for (uint32_t off = 0u; off < total_samples; off += kSamplesPerTick * 2u) {

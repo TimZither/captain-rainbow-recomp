@@ -476,7 +476,7 @@ void GxFifoProcessor::handle_bp_reg(uint8_t reg, uint32_t val) {
         if (reg == 0x00u || reg == 0x20u || reg == 0x21u || reg == 0x59u ||
             (reg >= 0x28u && reg <= 0x2Fu) || reg == 0x40u || reg == 0x41u ||
             (reg >= 0x80u && reg <= 0xBCu) || (reg >= 0xC0u && reg <= 0xE7u) ||
-            reg == 0xF3u || (reg >= 0xF6u && reg <= 0xFDu)) {
+            (reg >= 0xEEu && reg <= 0xF3u) || (reg >= 0xF6u && reg <= 0xFDu)) {
             draw_state_dirty_ = true;
         }
     } else if (reg < 0x52u || (reg > 0x66u && reg < 0xE0u) || reg > 0xE7u) {
@@ -554,11 +554,38 @@ void GxFifoProcessor::handle_bp_reg(uint8_t reg, uint32_t val) {
         if (copy_to_xfb) {
             ++efb_copy_count_;
             present_frame();
-        } else if (clear_after) {
-            // GXCopyTex with clear=GX_TRUE clears the EFB after copying to texture (e.g., shadow map pass)
-            current_frame_.draws.clear();
-            current_frame_.vertices.clear();
-            draw_state_dirty_ = true;
+        } else if (!current_frame_.draws.empty()) {
+            // GXCopyTex: record an offscreen EFB-to-texture copy pass so subsequent draws can sample it
+            const uint32_t src_tl = bp_regs_[0x49u];
+            const uint32_t src_wh = bp_regs_[0x4Au];
+            const uint32_t dst_phys = (bp_regs_[0x4Bu] & 0xFFFFFFu) << 5u;
+            const uint32_t src_x = src_tl & 0x3FFu;
+            const uint32_t src_y = (src_tl >> 10u) & 0x3FFu;
+            const uint32_t src_w = (src_wh & 0x3FFu) + 1u;
+            const uint32_t src_h = ((src_wh >> 10u) & 0x3FFu) + 1u;
+            const bool half_scale = (val & (1u << 10u)) != 0u;
+            const uint32_t dst_w = half_scale ? std::max<uint32_t>(1u, src_w / 2u) : src_w;
+            const uint32_t dst_h = half_scale ? std::max<uint32_t>(1u, src_h / 2u) : src_h;
+            if (dst_phys != 0u && src_w > 0u && src_h > 0u && src_w <= 640u && src_h <= 528u) {
+                EfbCopyOp op{};
+                op.draw_end = static_cast<uint32_t>(current_frame_.draws.size());
+                op.src_x = src_x;
+                op.src_y = src_y;
+                op.src_w = src_w;
+                op.src_h = src_h;
+                op.dst_va = phys_to_va(dst_phys);
+                op.dst_w = dst_w;
+                op.dst_h = dst_h;
+                op.clear_after = clear_after;
+                std::memcpy(op.clear_color, current_frame_.clear_color, sizeof(op.clear_color));
+                current_frame_.efb_copies.push_back(op);
+                draw_state_dirty_ = true;
+            } else if (clear_after) {
+                current_frame_.draws.clear();
+                current_frame_.vertices.clear();
+                current_frame_.efb_copies.clear();
+                draw_state_dirty_ = true;
+            }
         }
     }
 }
@@ -570,6 +597,7 @@ void GxFifoProcessor::present_frame() {
     }
     current_frame_.draws.clear();
     current_frame_.vertices.clear();
+    current_frame_.efb_copies.clear();
     draw_state_dirty_ = true;
     if (tex_cache_.size() > 4096u) {
         tex_cache_.clear();
@@ -1137,6 +1165,33 @@ void GxFifoProcessor::build_and_push_draw_call(uint32_t first_vert, uint32_t add
     const uint32_t num_stages = std::clamp(((genmode >> 10u) & 0xFu) + 1u, 1u, 16u);
     dc.num_tev_stages = static_cast<uint8_t>(num_stages);
     dc.alpha_cmp = bp_regs_[0xF3u];
+
+    // Decode Wii GX fog registers (BP 0xEE..0xF2)
+    const uint32_t fog_p3 = bp_regs_[0xF1u];
+    const uint8_t fog_fsel = static_cast<uint8_t>((fog_p3 >> 21u) & 7u);
+    if (fog_fsel != 0u) {
+        const uint32_t fog_p0 = bp_regs_[0xEEu];
+        const uint32_t fog_p1 = bp_regs_[0xEFu];
+        const uint32_t fog_p2 = bp_regs_[0xF0u];
+        const uint32_t fog_col = bp_regs_[0xF2u];
+        const uint32_t a_bits = (fog_p0 & 0xFFFFFu) << 12u;
+        const uint32_t c_bits = (fog_p3 & 0xFFFFFu) << 12u;
+        const uint32_t b_mag = fog_p1 & 0xFFFFFFu;
+        const uint32_t b_shift = std::min<uint32_t>(fog_p2 & 0x1Fu, 24u);
+        dc.fog_type = fog_fsel;
+        dc.fog_ortho = ((fog_p3 >> 20u) & 1u) != 0u;
+        dc.fog_a = std::bit_cast<float>(a_bits);
+        dc.fog_b_mag = static_cast<float>(b_mag) / 16777216.0f;
+        dc.fog_b_scale = 1.0f / static_cast<float>(1u << b_shift);
+        dc.fog_c = std::bit_cast<float>(c_bits);
+        dc.fog_color[0] = static_cast<float>((fog_col >> 16u) & 0xFFu) / 255.0f;
+        dc.fog_color[1] = static_cast<float>((fog_col >> 8u) & 0xFFu) / 255.0f;
+        dc.fog_color[2] = static_cast<float>(fog_col & 0xFFu) / 255.0f;
+        if (!std::isfinite(dc.fog_a) || !std::isfinite(dc.fog_c)) {
+            dc.fog_type = 0u;
+        }
+    }
+
     std::memcpy(dc.tev_reg, tev_reg_, sizeof(dc.tev_reg));
     std::memcpy(dc.konst_reg, konst_reg_, sizeof(dc.konst_reg));
 

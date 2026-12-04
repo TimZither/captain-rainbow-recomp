@@ -74,9 +74,10 @@ fs::path resolve_nand_path_locked(const NandState& st, const std::string& raw_pa
             continue;
         }
         if (s == "..") {
-            if (!parts.empty()) {
-                parts.pop_back();
+            if (parts.empty()) {
+                return {}; // Reject path traversal escaping save_root
             }
+            parts.pop_back();
             continue;
         }
         parts.push_back(s);

@@ -38,6 +38,10 @@ int main(int argc, char** argv) {
             cfg.renderer.force_render_from = static_cast<uint32_t>(std::strtoul(argv[++i], nullptr, 10));
         } else if (arg == "--software") {
             cfg.renderer.use_gpu = false;
+        } else if (arg == "--widescreen") {
+            cfg.renderer.widescreen = true;
+            cfg.renderer.window_width = 1280;
+            cfg.renderer.window_height = 720;
         } else if (arg == "--auto-press-a") {
             cfg.auto_press_a = true;
         } else if (arg == "--dump-frame" && i + 1 < argc) {
@@ -50,7 +54,7 @@ int main(int argc, char** argv) {
             cfg.renderer.render_scale = std::clamp(static_cast<uint32_t>(std::strtoul(argv[++i], nullptr, 10)), 1u, 4u);
         } else if (arg == "-h" || arg == "--help") {
             std::cerr << "Usage: " << argv[0]
-                      << " --data <extracted/DATA> [--save-dir <dir>] [--scale 1..4] [--software] [--headless] [--bench] [--bench-from N] [--max-frames N] [--dump-frame N --dump-path out.ppm] [--trace]\n";
+                      << " --data <extracted/DATA> [--save-dir <dir>] [--scale 1..4] [--widescreen] [--software] [--headless] [--bench] [--bench-from N] [--max-frames N] [--dump-frame N --dump-path out.ppm] [--trace]\n";
             return 0;
         } else {
             std::cerr << "Error: unknown or incomplete argument: " << arg << "\n";
@@ -80,6 +84,16 @@ int main(int argc, char** argv) {
     cr::recompiled::register_all_functions(dispatch);
     cr::hle::install_r7cj01_hooks(dispatch, mem, boot, cfg);
 
+    // Verify expected R7CJ01 DOL entry points exist before booting (guards against mismatched DOL revisions)
+    constexpr uint32_t kAddrOsInit = 0x8024DD60u;
+    constexpr uint32_t kAddrInitCpp = 0x8025C120u;
+    constexpr uint32_t kAddrMain = 0x8001CE60u;
+    if (!dispatch.lookup(kAddrOsInit) || !dispatch.lookup(kAddrInitCpp) || !dispatch.lookup(kAddrMain)) {
+        std::cerr << "[cr-player] Error: Expected R7CJ01 functions (OSInit=0x8024DD60, __init_cpp=0x8025C120, main=0x8001CE60) "
+                  << "were not found in the lifted dispatch table (boot entry=0x" << std::hex << boot.entry_point << std::dec << ").\n";
+        return 1;
+    }
+
     // Initialize PowerPC registers exactly as __init_registers does in R7CJ01
     cr::PpcContext ctx;
     ctx.r[1] = 0x80639858u;  // Stack pointer
@@ -88,14 +102,14 @@ int main(int argc, char** argv) {
     ctx.r[3] = 0u;           // argc
     ctx.r[4] = 0u;           // argv
 
-    std::printf("[cr-player] Running OSInit (0x8024DD60)...\n");
-    dispatch.call(ctx, mem, 0x8024DD60u);
+    std::printf("[cr-player] Running OSInit (0x%08X)...\n", kAddrOsInit);
+    dispatch.call(ctx, mem, kAddrOsInit);
 
-    std::printf("[cr-player] Running __init_cpp (0x8025C120)...\n");
-    dispatch.call(ctx, mem, 0x8025C120u);
+    std::printf("[cr-player] Running __init_cpp (0x%08X)...\n", kAddrInitCpp);
+    dispatch.call(ctx, mem, kAddrInitCpp);
 
-    std::printf("[cr-player] Entering Captain Rainbow main() (0x8001CE60)...\n");
-    dispatch.call(ctx, mem, 0x8001CE60u);
+    std::printf("[cr-player] Entering Captain Rainbow main() (0x%08X)...\n", kAddrMain);
+    dispatch.call(ctx, mem, kAddrMain);
 
     std::printf("[cr-player] main() returned r3=0x%08X\n", ctx.r[3]);
     return 0;

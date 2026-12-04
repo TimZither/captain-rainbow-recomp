@@ -37,6 +37,45 @@ target_include_directories(cr-runtime
         "${CMAKE_CURRENT_SOURCE_DIR}/include"
 )
 
+# Optional Vulkan SPIR-V shader compilation (enables hardware Vulkan GPU backend on Linux & Windows)
+find_program(CR_GLSLC_EXECUTABLE NAMES glslc)
+find_program(CR_GLSLANG_EXECUTABLE NAMES glslangValidator)
+if(CR_GLSLC_EXECUTABLE OR CR_GLSLANG_EXECUTABLE)
+    set(CR_SHADER_OUT_DIR "${CMAKE_CURRENT_BINARY_DIR}/generated_shaders")
+    file(MAKE_DIRECTORY "${CR_SHADER_OUT_DIR}")
+    set(CR_VERT_SRC "${CMAKE_CURRENT_SOURCE_DIR}/shaders/gx_tev.vert")
+    set(CR_FRAG_SRC "${CMAKE_CURRENT_SOURCE_DIR}/shaders/gx_tev.frag")
+    set(CR_VERT_SPV "${CR_SHADER_OUT_DIR}/gx_tev.vert.spv")
+    set(CR_FRAG_SPV "${CR_SHADER_OUT_DIR}/gx_tev.frag.spv")
+    set(CR_SPIRV_HPP "${CR_SHADER_OUT_DIR}/cr_gx_spirv_shaders.hpp")
+
+    if(CR_GLSLC_EXECUTABLE)
+        set(CR_VERT_CMD "${CR_GLSLC_EXECUTABLE}" -O -fshader-stage=vertex "${CR_VERT_SRC}" -o "${CR_VERT_SPV}")
+        set(CR_FRAG_CMD "${CR_GLSLC_EXECUTABLE}" -O -fshader-stage=fragment "${CR_FRAG_SRC}" -o "${CR_FRAG_SPV}")
+    else()
+        set(CR_VERT_CMD "${CR_GLSLANG_EXECUTABLE}" -V -S vert "${CR_VERT_SRC}" -o "${CR_VERT_SPV}")
+        set(CR_FRAG_CMD "${CR_GLSLANG_EXECUTABLE}" -V -S frag "${CR_FRAG_SRC}" -o "${CR_FRAG_SPV}")
+    endif()
+
+    add_custom_command(
+        OUTPUT "${CR_VERT_SPV}" "${CR_FRAG_SPV}" "${CR_SPIRV_HPP}"
+        COMMAND ${CR_VERT_CMD}
+        COMMAND ${CR_FRAG_CMD}
+        COMMAND "${CMAKE_COMMAND}"
+            "-DVERT_SPV=${CR_VERT_SPV}"
+            "-DFRAG_SPV=${CR_FRAG_SPV}"
+            "-DOUT_HPP=${CR_SPIRV_HPP}"
+            -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/bin2hpp.cmake"
+        DEPENDS "${CR_VERT_SRC}" "${CR_FRAG_SRC}" "${CMAKE_CURRENT_SOURCE_DIR}/cmake/bin2hpp.cmake"
+        COMMENT "[cr-runtime] Compiling Wii GX TEV shaders to Vulkan SPIR-V"
+        VERBATIM
+    )
+    add_custom_target(cr-gx-spirv-shaders DEPENDS "${CR_SPIRV_HPP}")
+    add_dependencies(cr-runtime cr-gx-spirv-shaders)
+    target_include_directories(cr-runtime PRIVATE "${CR_SHADER_OUT_DIR}")
+    target_compile_definitions(cr-runtime PRIVATE CR_HAS_SPIRV_SHADERS=1)
+endif()
+
 if(TARGET SDL3::SDL3)
     set(CR_SDL3_TARGET SDL3::SDL3)
 elseif(TARGET SDL3::SDL3-static)

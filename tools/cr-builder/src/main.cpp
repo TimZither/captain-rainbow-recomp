@@ -25,6 +25,22 @@ namespace fs = std::filesystem;
 
 namespace {
 
+#ifdef _WIN32
+std::wstring utf8_to_wide(const std::string& s) {
+    if (s.empty()) return {};
+    int needed = MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), nullptr, 0);
+    UINT cp = CP_UTF8;
+    if (needed <= 0) {
+        cp = CP_ACP;
+        needed = MultiByteToWideChar(cp, 0, s.data(), static_cast<int>(s.size()), nullptr, 0);
+        if (needed <= 0) return {};
+    }
+    std::wstring w(static_cast<size_t>(needed), L'\0');
+    MultiByteToWideChar(cp, 0, s.data(), static_cast<int>(s.size()), w.data(), needed);
+    return w;
+}
+#endif
+
 std::string quote_arg(const std::string& s) {
 #ifdef _WIN32
     // Standard Windows CommandLineToArgvW escaping rules
@@ -76,13 +92,13 @@ int run_cmd(const std::vector<std::string>& args) {
     std::printf("[cr-builder] $ %s\n", cmd.c_str());
     std::fflush(stdout);
 #ifdef _WIN32
-    STARTUPINFOA si{};
+    STARTUPINFOW si{};
     si.cb = sizeof(si);
     PROCESS_INFORMATION pi{};
-    std::string mutable_cmd = cmd;
-    if (!CreateProcessA(nullptr, mutable_cmd.data(), nullptr, nullptr, TRUE, 0, nullptr, nullptr, &si, &pi)) {
+    std::wstring mutable_cmd = utf8_to_wide(cmd);
+    if (!CreateProcessW(nullptr, mutable_cmd.data(), nullptr, nullptr, TRUE, 0, nullptr, nullptr, &si, &pi)) {
         const DWORD err = GetLastError();
-        std::cerr << "[cr-builder] Error: CreateProcessA failed for '" << args[0]
+        std::cerr << "[cr-builder] Error: CreateProcessW failed for '" << args[0]
                   << "' (Win32 error " << err << ")\n";
         return 1;
     }
@@ -111,7 +127,7 @@ void print_usage(const char* argv0) {
         << "  --cc <path>          Explicit C compiler path for CMake\n"
         << "  --cxx <path>         Explicit C++ compiler path for CMake\n"
         << "  --sdl3-src <dir>     Pre-fetched SDL3 source directory (skips FetchContent download)\n"
-        << "  --jobs <N>           Parallel compile jobs (default: up to 12)\n"
+        << "  --jobs <N>           Parallel compile jobs (default: up to 6)\n"
         << "  --scale <1..4>       Default internal render scale in launcher (default: 2 = 1280x960)\n"
         << "  --recomp <path>      Explicit path to cr-recomp executable\n"
         << "  --source <dir>       Explicit path to captain-rainbow-recomp source root\n"
@@ -181,7 +197,8 @@ fs::path find_cached_sdl3_src(const fs::path& argv0, const fs::path& explicit_pa
 
 bool has_exe_in_path(const char* name) {
 #ifdef _WIN32
-    return SearchPathA(nullptr, name, ".exe", 0, nullptr, nullptr) != 0;
+    const std::wstring wname = utf8_to_wide(name);
+    return !wname.empty() && SearchPathW(nullptr, wname.c_str(), L".exe", 0, nullptr, nullptr) != 0;
 #else
     std::string check = std::string("command -v ") + name + " >/dev/null 2>&1";
     return std::system(check.c_str()) == 0;
@@ -217,22 +234,23 @@ int main(int argc, char** argv) {
     fs::path sdl3_src_dir;
     fs::path c_compiler;
     fs::path cxx_compiler;
+    std::error_code init_ec;
 #ifdef CR_DEFAULT_SOURCE_DIR
     source_dir = CR_DEFAULT_SOURCE_DIR;
 #endif
 #ifdef CR_DEFAULT_C_COMPILER
-    if (!std::getenv("CC") && fs::exists(CR_DEFAULT_C_COMPILER)) {
+    if (!std::getenv("CC") && fs::exists(CR_DEFAULT_C_COMPILER, init_ec)) {
         c_compiler = CR_DEFAULT_C_COMPILER;
     }
 #endif
 #ifdef CR_DEFAULT_CXX_COMPILER
-    if (!std::getenv("CXX") && fs::exists(CR_DEFAULT_CXX_COMPILER)) {
+    if (!std::getenv("CXX") && fs::exists(CR_DEFAULT_CXX_COMPILER, init_ec)) {
         cxx_compiler = CR_DEFAULT_CXX_COMPILER;
     }
 #endif
     std::string build_type = "Release";
     std::string generator;
-    uint32_t jobs = std::clamp(std::thread::hardware_concurrency(), 1u, 12u);
+    uint32_t jobs = std::clamp(std::thread::hardware_concurrency(), 1u, 6u);
     uint32_t default_scale = 2u;
     bool recomp_only = false;
 
@@ -453,6 +471,7 @@ int main(int argc, char** argv) {
     {
         std::ofstream ofs(launcher);
         ofs << "@echo off\r\n"
+            << "chcp 65001 >nul\r\n"
             << "setlocal\r\n"
             << "set DIR=%~dp0\r\n"
             << "\"%DIR%cr-player.exe\" --data \"" << data_dir.string()

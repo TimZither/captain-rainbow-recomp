@@ -120,6 +120,27 @@ struct DrawCall {
     uint32_t scissor_y = 0;
     uint32_t scissor_w = 640;
     uint32_t scissor_h = 480;
+    // GX Fog state (BP 0xEE..0xF2)
+    uint8_t fog_type = 0;   // 0=NONE, 2=LIN, 4=EXP, 5=EXP2, 6=REVEXP, 7=REVEXP2
+    bool fog_ortho = false; // true = orthographic fog, false = perspective fog
+    float fog_a = 0.0f;
+    float fog_b_mag = 0.0f;
+    float fog_b_scale = 1.0f;
+    float fog_c = 0.0f;
+    float fog_color[3] = {0.0f, 0.0f, 0.0f};
+};
+
+struct EfbCopyOp {
+    uint32_t draw_end = 0; // Render draws up to this index before copying EFB -> texture
+    uint32_t src_x = 0;
+    uint32_t src_y = 0;
+    uint32_t src_w = 0;
+    uint32_t src_h = 0;
+    uint32_t dst_va = 0;
+    uint32_t dst_w = 0;
+    uint32_t dst_h = 0;
+    bool clear_after = false;
+    float clear_color[4] = {0.0f, 0.0f, 0.0f, 1.0f};
 };
 
 struct FramePacket {
@@ -127,6 +148,7 @@ struct FramePacket {
     float clear_color[4] = {0.0f, 0.0f, 0.0f, 1.0f};
     std::vector<DrawVertex> vertices;
     std::vector<DrawCall> draws;
+    std::vector<EfbCopyOp> efb_copies;
 };
 
 // Decode GC/Wii tiled texture from guest RAM into RGBA8.

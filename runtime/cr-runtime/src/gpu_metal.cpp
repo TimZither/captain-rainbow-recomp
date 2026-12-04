@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <unordered_map>
@@ -9,6 +10,20 @@
 
 #include <SDL3/SDL.h>
 #include <SDL3/SDL_gpu.h>
+
+#if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
+
+#if defined(CR_HAS_SPIRV_SHADERS)
+#include "cr_gx_spirv_shaders.hpp"
+#endif
 
 namespace cr {
 
@@ -22,27 +37,22 @@ namespace {
 static_assert(sizeof(gx::DrawVertex) == 64u, "DrawVertex layout mismatch with GPU vertex shader");
 
 struct alignas(16) GpuTevStageUbo {
-    uint32_t color_env;
-    uint32_t alpha_env;
-    uint32_t tex_map;
-    uint32_t tex_coord;
-    uint32_t tex_enable;
-    uint32_t ras_chan;
-    uint32_t kcolor_sel;
-    uint32_t kalpha_sel;
+    uint32_t a[4]; // color_env, alpha_env, tex_map, tex_coord
+    uint32_t b[4]; // tex_enable, ras_chan, kcolor_sel, kalpha_sel
 };
 
 struct alignas(16) GpuTevUniforms {
-    uint32_t num_stages;
-    uint32_t alpha_cmp;
-    uint32_t tex_bound_mask;
-    uint32_t pad0;
+    uint32_t header[4]; // num_stages, alpha_cmp, tex_bound_mask, fog_mode
+    float fog_params[4]; // fog_a, fog_b_mag, fog_b_scale, fog_c
+    float fog_color[4];  // r, g, b, 0
     float tev_reg[4][4];
     float konst_reg[4][4];
     GpuTevStageUbo stages[16];
 };
+static_assert(sizeof(GpuTevUniforms) == 688u, "GpuTevUniforms std140/cbuffer/MSL layout mismatch");
 
-// Metal Shading Language (MSL) Vertex + Full 16-stage Wii GX TEV Fragment Ubershader
+#if defined(__APPLE__)
+// Metal Shading Language (MSL) Vertex + Full 16-stage Wii GX TEV + Fog Fragment Ubershader
 static const char kGxMetalShaderSource[] = R"MSL(
 #include <metal_stdlib>
 using namespace metal;
@@ -72,21 +82,14 @@ vertex VertexOut vs_main(VertexIn in [[stage_in]]) {
 }
 
 struct TevStage {
-    uint color_env;
-    uint alpha_env;
-    uint tex_map;
-    uint tex_coord;
-    uint tex_enable;
-    uint ras_chan;
-    uint kcolor_sel;
-    uint kalpha_sel;
+    uint4 a; // x=color_env, y=alpha_env, z=tex_map, w=tex_coord
+    uint4 b; // x=tex_enable, y=ras_chan, z=kcolor_sel, w=kalpha_sel
 };
 
 struct TevUniforms {
-    uint num_stages;
-    uint alpha_cmp;
-    uint tex_bound_mask;
-    uint pad0;
+    uint4 header;     // x=num_stages, y=alpha_cmp, z=tex_bound_mask, w=fog_mode
+    float4 fog_params; // x=fog_a, y=fog_b_mag, z=fog_b_scale, w=fog_c
+    float4 fog_color;
     float4 tev_reg[4];
     float4 konst_reg[4];
     TevStage stages[16];
@@ -198,33 +201,37 @@ fragment float4 fs_main(VertexOut in [[stage_in]],
                         texture2d<float> tex5 [[texture(5)]], sampler samp5 [[sampler(5)]],
                         texture2d<float> tex6 [[texture(6)]], sampler samp6 [[sampler(6)]],
                         texture2d<float> tex7 [[texture(7)]], sampler samp7 [[sampler(7)]]) {
+    uint stages = min(u.header.x, 16u);
+    uint alpha_cmp = u.header.y;
+    uint tex_bound_mask = u.header.z;
+    uint fog_mode = u.header.w;
+
     float4 out_col;
-    uint stages = min(u.num_stages, 16u);
     TevStage s0 = u.stages[0];
 
-    // Fast path 1: 1-stage modulate (TEX0 * RASC) — avoids 8-way sampler switch & register spills
-    if (stages == 1u && s0.color_env == 0x08F8AFu && s0.alpha_env == 0x08F2F0u &&
-        s0.ras_chan != 7u && (s0.tex_enable == 0u || s0.tex_map == 0u)) {
-        uint tc = (s0.tex_coord < 4u) ? s0.tex_coord : 0u;
-        float4 texc = (s0.tex_enable != 0u && ((u.tex_bound_mask & 1u) != 0u))
+    // Fast path 1: 1-stage modulate (TEX0 * RASC)
+    if (stages == 1u && s0.a.x == 0x08F8AFu && s0.a.y == 0x08F2F0u &&
+        s0.b.y != 7u && (s0.b.x == 0u || s0.a.z == 0u)) {
+        uint tc = (s0.a.w < 4u) ? s0.a.w : 0u;
+        float4 texc = (s0.b.x != 0u && ((tex_bound_mask & 1u) != 0u))
                           ? tex0.sample(samp0, float2(in.uv_u[tc], in.uv_v[tc]))
                           : float4(1.0f);
         out_col = clamp(texc * in.col, 0.0f, 1.0f);
     }
-    // Fast path 2: 2-stage NW4R::g3d (s0=TEX0*RASC, s1=KONST + CPREV*C1) — #1 3D shader in Captain Rainbow!
-    else if (stages == 2u && s0.color_env == 0x08F8AFu && s0.alpha_env == 0x08F2F0u &&
-             s0.ras_chan != 7u && (s0.tex_enable == 0u || s0.tex_map == 0u) &&
-             u.stages[1].tex_enable == 0u && u.stages[1].color_env == 0x08F40Eu && u.stages[1].alpha_env == 0x08FF80u) {
-        uint tc = (s0.tex_coord < 4u) ? s0.tex_coord : 0u;
-        float4 texc = (s0.tex_enable != 0u && ((u.tex_bound_mask & 1u) != 0u))
+    // Fast path 2: 2-stage NW4R::g3d (s0=TEX0*RASC, s1=KONST + CPREV*C1)
+    else if (stages == 2u && s0.a.x == 0x08F8AFu && s0.a.y == 0x08F2F0u &&
+             s0.b.y != 7u && (s0.b.x == 0u || s0.a.z == 0u) &&
+             u.stages[1].b.x == 0u && u.stages[1].a.x == 0x08F40Eu && u.stages[1].a.y == 0x08FF80u) {
+        uint tc = (s0.a.w < 4u) ? s0.a.w : 0u;
+        float4 texc = (s0.b.x != 0u && ((tex_bound_mask & 1u) != 0u))
                           ? tex0.sample(samp0, float2(in.uv_u[tc], in.uv_v[tc]))
                           : float4(1.0f);
         float4 p = clamp(texc * in.col, 0.0f, 1.0f);
-        float3 kc = get_konst_color(u.stages[1].kcolor_sel, u.konst_reg);
+        float3 kc = get_konst_color(u.stages[1].b.z, u.konst_reg);
         out_col = float4(clamp(kc + p.rgb * u.tev_reg[2].rgb, 0.0f, 1.0f), p.a);
     }
     // Fast path 3: 1-stage pass color (RASC)
-    else if (stages == 1u && s0.tex_enable == 0u && s0.color_env == 0x08FFFAu && s0.alpha_env == 0x08FFD0u && s0.ras_chan != 7u) {
+    else if (stages == 1u && s0.b.x == 0u && s0.a.x == 0x08FFFAu && s0.a.y == 0x08FFD0u && s0.b.y != 7u) {
         out_col = clamp(in.col, 0.0f, 1.0f);
     }
     // General full 16-stage Wii GX TEV evaluator
@@ -241,18 +248,18 @@ fragment float4 fs_main(VertexOut in [[stage_in]],
         for (uint s = 0u; s < stages; ++s) {
             TevStage stg = u.stages[s];
             float4 texc = float4(1.0f);
-            if (stg.tex_enable != 0u && ((u.tex_bound_mask & (1u << stg.tex_map)) != 0u)) {
-                uint tc = (stg.tex_coord < 4u) ? stg.tex_coord : 0u;
+            if (stg.b.x != 0u && ((tex_bound_mask & (1u << stg.a.z)) != 0u)) {
+                uint tc = (stg.a.w < 4u) ? stg.a.w : 0u;
                 float2 uv = float2(in.uv_u[tc], in.uv_v[tc]);
-                texc = sample_slot(stg.tex_map, uv,
+                texc = sample_slot(stg.a.z, uv,
                                    tex0, samp0, tex1, samp1, tex2, samp2, tex3, samp3,
                                    tex4, samp4, tex5, samp5, tex6, samp6, tex7, samp7);
             }
-            float4 rasc = (stg.ras_chan == 7u) ? float4(0.0f) : in.col;
-            float3 kc = get_konst_color(stg.kcolor_sel, u.konst_reg);
-            float ka = get_konst_alpha(stg.kalpha_sel, u.konst_reg);
+            float4 rasc = (stg.b.y == 7u) ? float4(0.0f) : in.col;
+            float3 kc = get_konst_color(stg.b.z, u.konst_reg);
+            float ka = get_konst_alpha(stg.b.w, u.konst_reg);
 
-            uint ce = stg.color_env;
+            uint ce = stg.a.x;
             float3 ca = get_tev_color_in((ce >> 12u) & 15u, reg, texc, rasc, kc);
             float3 cb = get_tev_color_in((ce >> 8u)  & 15u, reg, texc, rasc, kc);
             float3 cc = get_tev_color_in((ce >> 4u)  & 15u, reg, texc, rasc, kc);
@@ -265,7 +272,6 @@ fragment float4 fs_main(VertexOut in [[stage_in]],
 
             float3 out_rgb;
             if (cbias == 3u) {
-                // GX TEV color compare mode (cscale_bits: 0=R8, 1=GR16, 2=BGR24, 3=RGB8; csub: 0=>, 1===)
                 uint3 ia = uint3(clamp(ca, 0.0f, 1.0f) * 255.0f + 0.5f);
                 uint3 ib = uint3(clamp(cb, 0.0f, 1.0f) * 255.0f + 0.5f);
                 if (cscale_bits == 3u) {
@@ -284,7 +290,7 @@ fragment float4 fs_main(VertexOut in [[stage_in]],
             }
             if (cclamp) out_rgb = clamp(out_rgb, 0.0f, 1.0f);
 
-            uint ae = stg.alpha_env;
+            uint ae = stg.a.y;
             float aa = get_tev_alpha_in((ae >> 13u) & 7u, reg, texc, rasc, ka);
             float ab = get_tev_alpha_in((ae >> 10u) & 7u, reg, texc, rasc, ka);
             float ac = get_tev_alpha_in((ae >> 7u)  & 7u, reg, texc, rasc, ka);
@@ -324,13 +330,13 @@ fragment float4 fs_main(VertexOut in [[stage_in]],
         out_col = clamp(reg[0], 0.0f, 1.0f);
     }
 
-    uint comp0 = (u.alpha_cmp >> 16u) & 7u;
-    uint comp1 = (u.alpha_cmp >> 19u) & 7u;
-    uint logic = (u.alpha_cmp >> 22u) & 3u;
+    uint comp0 = (alpha_cmp >> 16u) & 7u;
+    uint comp1 = (alpha_cmp >> 19u) & 7u;
+    uint logic = (alpha_cmp >> 22u) & 3u;
     if (!(comp0 == 7u && comp1 == 7u && logic == 0u)) {
         uint a8 = uint(clamp(out_col.a, 0.0f, 1.0f) * 255.0f + 0.5f);
-        uint ref0 = u.alpha_cmp & 255u;
-        uint ref1 = (u.alpha_cmp >> 8u) & 255u;
+        uint ref0 = alpha_cmp & 255u;
+        uint ref1 = (alpha_cmp >> 8u) & 255u;
         bool r0 = alpha_cmp_op(comp0, a8, ref0);
         bool r1 = alpha_cmp_op(comp1, a8, ref1);
         bool pass = (logic == 0u) ? (r0 && r1) : ((logic == 1u) ? (r0 || r1) : ((logic == 2u) ? (r0 != r1) : (r0 == r1)));
@@ -339,9 +345,414 @@ fragment float4 fs_main(VertexOut in [[stage_in]],
         }
     }
 
+    // GX Fog
+    uint fog_type = fog_mode & 7u;
+    if (fog_type != 0u) {
+        bool fog_ortho = (fog_mode & 8u) != 0u;
+        float z_hw = clamp(in.pos.z, 0.0f, 1.0f);
+        float ze;
+        if (fog_ortho) {
+            ze = u.fog_params.x * z_hw;
+        } else {
+            float denom = u.fog_params.y - z_hw * u.fog_params.z;
+            ze = (abs(denom) > 1e-6f) ? (u.fog_params.x / denom) : 1.0f;
+        }
+        float t = clamp(ze - u.fog_params.w, 0.0f, 1.0f);
+        float f = 0.0f;
+        if (fog_type == 2u) {
+            f = t;
+        } else if (fog_type == 4u) {
+            f = 1.0f - exp2(-8.0f * t);
+        } else if (fog_type == 5u) {
+            f = 1.0f - exp2(-8.0f * t * t);
+        } else if (fog_type == 6u) {
+            float it = 1.0f - t;
+            f = exp2(-8.0f * it);
+        } else if (fog_type == 7u) {
+            float it = 1.0f - t;
+            f = exp2(-8.0f * it * it);
+        }
+        out_col.rgb = mix(out_col.rgb, u.fog_color.rgb, clamp(f, 0.0f, 1.0f));
+    }
+
     return out_col;
 }
 )MSL";
+#endif
+
+#if defined(_WIN32)
+// HLSL SM 5.1 Vertex + Full 16-stage Wii GX TEV + Fog Pixel Shader for Windows D3D12 (compiled via d3dcompiler_47.dll)
+static const char kGxHlslShaderSource[] = R"HLSL(
+struct VertexIn {
+    float4 pos  : TEXCOORD0;
+    float4 col  : TEXCOORD1;
+    float4 uv_u : TEXCOORD2;
+    float4 uv_v : TEXCOORD3;
+};
+
+struct VertexOut {
+    float4 pos  : SV_Position;
+    float4 col  : TEXCOORD0;
+    float4 uv_u : TEXCOORD1;
+    float4 uv_v : TEXCOORD2;
+};
+
+VertexOut vs_main(VertexIn input) {
+    VertexOut output;
+    output.pos = float4(input.pos.x, input.pos.y, input.pos.w + input.pos.z, input.pos.w);
+    output.col = input.col;
+    output.uv_u = input.uv_u;
+    output.uv_v = input.uv_v;
+    return output;
+}
+
+Texture2D tex0 : register(t0, space2); SamplerState samp0 : register(s0, space2);
+Texture2D tex1 : register(t1, space2); SamplerState samp1 : register(s1, space2);
+Texture2D tex2 : register(t2, space2); SamplerState samp2 : register(s2, space2);
+Texture2D tex3 : register(t3, space2); SamplerState samp3 : register(s3, space2);
+Texture2D tex4 : register(t4, space2); SamplerState samp4 : register(s4, space2);
+Texture2D tex5 : register(t5, space2); SamplerState samp5 : register(s5, space2);
+Texture2D tex6 : register(t6, space2); SamplerState samp6 : register(s6, space2);
+Texture2D tex7 : register(t7, space2); SamplerState samp7 : register(s7, space2);
+
+struct TevStage {
+    uint4 a; // x=color_env, y=alpha_env, z=tex_map, w=tex_coord
+    uint4 b; // x=tex_enable, y=ras_chan, z=kcolor_sel, w=kalpha_sel
+};
+
+cbuffer TevUniforms : register(b0, space3) {
+    uint4 u_header;     // x=num_stages, y=alpha_cmp, z=tex_bound_mask, w=fog_mode
+    float4 u_fog_params;
+    float4 u_fog_color;
+    float4 u_tev_reg[4];
+    float4 u_konst_reg[4];
+    TevStage u_stages[16];
+};
+
+float get_vec_comp(float4 v, uint idx) {
+    if (idx == 0u) return v.x;
+    if (idx == 1u) return v.y;
+    if (idx == 2u) return v.z;
+    return v.w;
+}
+
+float3 get_konst_color(uint sel) {
+    if (sel <= 7u) {
+        float v = float(8u - sel) * 0.125f;
+        return float3(v, v, v);
+    } else if (sel >= 12u && sel <= 15u) {
+        return u_konst_reg[sel - 12u].rgb;
+    } else if (sel >= 16u && sel <= 31u) {
+        uint comp = (sel - 16u) >> 2u;
+        uint idx = (sel - 16u) & 3u;
+        float v = get_vec_comp(u_konst_reg[idx], comp);
+        return float3(v, v, v);
+    }
+    return float3(1.0f, 1.0f, 1.0f);
+}
+
+float get_konst_alpha(uint sel) {
+    if (sel <= 7u) {
+        return float(8u - sel) * 0.125f;
+    } else if (sel >= 16u && sel <= 31u) {
+        uint comp = (sel - 16u) >> 2u;
+        uint idx = (sel - 16u) & 3u;
+        return get_vec_comp(u_konst_reg[idx], comp);
+    }
+    return 1.0f;
+}
+
+float3 get_tev_color_in(uint sel, float4 r0, float4 r1, float4 r2, float4 r3, float4 texc, float4 rasc, float3 kc) {
+    switch (sel & 15u) {
+        case 0u:  return r0.rgb;
+        case 1u:  return r0.aaa;
+        case 2u:  return r1.rgb;
+        case 3u:  return r1.aaa;
+        case 4u:  return r2.rgb;
+        case 5u:  return r2.aaa;
+        case 6u:  return r3.rgb;
+        case 7u:  return r3.aaa;
+        case 8u:  return texc.rgb;
+        case 9u:  return texc.aaa;
+        case 10u: return rasc.rgb;
+        case 11u: return rasc.aaa;
+        case 12u: return float3(1.0f, 1.0f, 1.0f);
+        case 13u: return float3(0.5f, 0.5f, 0.5f);
+        case 14u: return kc;
+        default:  return float3(0.0f, 0.0f, 0.0f);
+    }
+}
+
+float get_tev_alpha_in(uint sel, float4 r0, float4 r1, float4 r2, float4 r3, float4 texc, float4 rasc, float ka) {
+    switch (sel & 7u) {
+        case 0u: return r0.a;
+        case 1u: return r1.a;
+        case 2u: return r2.a;
+        case 3u: return r3.a;
+        case 4u: return texc.a;
+        case 5u: return rasc.a;
+        case 6u: return ka;
+        default: return 0.0f;
+    }
+}
+
+bool alpha_cmp_op(uint op, uint a, uint refv) {
+    switch (op & 7u) {
+        case 0u: return false;
+        case 1u: return a < refv;
+        case 2u: return a == refv;
+        case 3u: return a <= refv;
+        case 4u: return a > refv;
+        case 5u: return a != refv;
+        case 6u: return a >= refv;
+        default: return true;
+    }
+}
+
+float4 sample_slot(uint slot, float2 uv) {
+    switch (slot & 7u) {
+        case 0u: return tex0.Sample(samp0, uv);
+        case 1u: return tex1.Sample(samp1, uv);
+        case 2u: return tex2.Sample(samp2, uv);
+        case 3u: return tex3.Sample(samp3, uv);
+        case 4u: return tex4.Sample(samp4, uv);
+        case 5u: return tex5.Sample(samp5, uv);
+        case 6u: return tex6.Sample(samp6, uv);
+        default: return tex7.Sample(samp7, uv);
+    }
+}
+
+float4 fs_main(VertexOut input) : SV_Target0 {
+    uint stages = min(u_header.x, 16u);
+    uint alpha_cmp = u_header.y;
+    uint tex_bound_mask = u_header.z;
+    uint fog_mode = u_header.w;
+
+    float4 out_col;
+    TevStage s0 = u_stages[0];
+
+    if (stages == 1u && s0.a.x == 0x08F8AFu && s0.a.y == 0x08F2F0u &&
+        s0.b.y != 7u && (s0.b.x == 0u || s0.a.z == 0u)) {
+        uint tc = (s0.a.w < 4u) ? s0.a.w : 0u;
+        float2 uv = float2(get_vec_comp(input.uv_u, tc), get_vec_comp(input.uv_v, tc));
+        float4 texc = (s0.b.x != 0u && ((tex_bound_mask & 1u) != 0u)) ? tex0.Sample(samp0, uv) : float4(1, 1, 1, 1);
+        out_col = saturate(texc * input.col);
+    } else if (stages == 2u && s0.a.x == 0x08F8AFu && s0.a.y == 0x08F2F0u &&
+               s0.b.y != 7u && (s0.b.x == 0u || s0.a.z == 0u) &&
+               u_stages[1].b.x == 0u && u_stages[1].a.x == 0x08F40Eu && u_stages[1].a.y == 0x08FF80u) {
+        uint tc = (s0.a.w < 4u) ? s0.a.w : 0u;
+        float2 uv = float2(get_vec_comp(input.uv_u, tc), get_vec_comp(input.uv_v, tc));
+        float4 texc = (s0.b.x != 0u && ((tex_bound_mask & 1u) != 0u)) ? tex0.Sample(samp0, uv) : float4(1, 1, 1, 1);
+        float4 p = saturate(texc * input.col);
+        float3 kc = get_konst_color(u_stages[1].b.z);
+        out_col = float4(saturate(kc + p.rgb * u_tev_reg[2].rgb), p.a);
+    } else if (stages == 1u && s0.b.x == 0u && s0.a.x == 0x08FFFAu && s0.a.y == 0x08FFD0u && s0.b.y != 7u) {
+        out_col = saturate(input.col);
+    } else {
+        float4 r0 = u_tev_reg[0];
+        float4 r1 = u_tev_reg[1];
+        float4 r2 = u_tev_reg[2];
+        float4 r3 = u_tev_reg[3];
+
+        static const float kBias[4] = { 0.0f, 0.5f, -0.5f, 0.0f };
+        static const float kScale[4] = { 1.0f, 2.0f, 4.0f, 0.5f };
+
+        for (uint s = 0u; s < stages; ++s) {
+            TevStage stg = u_stages[s];
+            float4 texc = float4(1, 1, 1, 1);
+            if (stg.b.x != 0u && ((tex_bound_mask & (1u << stg.a.z)) != 0u)) {
+                uint tc = (stg.a.w < 4u) ? stg.a.w : 0u;
+                float2 uv = float2(get_vec_comp(input.uv_u, tc), get_vec_comp(input.uv_v, tc));
+                texc = sample_slot(stg.a.z, uv);
+            }
+            float4 rasc = (stg.b.y == 7u) ? float4(0, 0, 0, 0) : input.col;
+            float3 kc = get_konst_color(stg.b.z);
+            float ka = get_konst_alpha(stg.b.w);
+
+            uint ce = stg.a.x;
+            float3 ca = get_tev_color_in((ce >> 12u) & 15u, r0, r1, r2, r3, texc, rasc, kc);
+            float3 cb = get_tev_color_in((ce >> 8u)  & 15u, r0, r1, r2, r3, texc, rasc, kc);
+            float3 cc = get_tev_color_in((ce >> 4u)  & 15u, r0, r1, r2, r3, texc, rasc, kc);
+            float3 cd = get_tev_color_in((ce >> 0u)  & 15u, r0, r1, r2, r3, texc, rasc, kc);
+            uint cbias = (ce >> 16u) & 3u;
+            bool csub = ((ce >> 18u) & 1u) != 0u;
+            bool cclamp = ((ce >> 19u) & 1u) != 0u;
+            uint cscale_bits = (ce >> 20u) & 3u;
+            uint cdest = (ce >> 22u) & 3u;
+
+            float3 out_rgb;
+            if (cbias == 3u) {
+                uint3 ia = uint3(saturate(ca) * 255.0f + 0.5f);
+                uint3 ib = uint3(saturate(cb) * 255.0f + 0.5f);
+                if (cscale_bits == 3u) {
+                    bool3 cmp = csub ? (ia == ib) : (ia > ib);
+                    out_rgb = cd + float3(cmp.x ? cc.x : 0.0f, cmp.y ? cc.y : 0.0f, cmp.z ? cc.z : 0.0f);
+                } else {
+                    uint va = ia.r, vb = ib.r;
+                    if (cscale_bits == 1u) { va |= (ia.g << 8u); vb |= (ib.g << 8u); }
+                    else if (cscale_bits == 2u) { va |= (ia.g << 8u) | (ia.b << 16u); vb |= (ib.g << 8u) | (ib.b << 16u); }
+                    bool cmp = csub ? (va == vb) : (va > vb);
+                    out_rgb = cd + (cmp ? cc : float3(0, 0, 0));
+                }
+            } else {
+                float3 mixv = lerp(ca, cb, cc);
+                out_rgb = (cd + (csub ? -mixv : mixv) + kBias[cbias]) * kScale[cscale_bits];
+            }
+            if (cclamp) out_rgb = saturate(out_rgb);
+
+            uint ae = stg.a.y;
+            float aa = get_tev_alpha_in((ae >> 13u) & 7u, r0, r1, r2, r3, texc, rasc, ka);
+            float ab = get_tev_alpha_in((ae >> 10u) & 7u, r0, r1, r2, r3, texc, rasc, ka);
+            float ac = get_tev_alpha_in((ae >> 7u)  & 7u, r0, r1, r2, r3, texc, rasc, ka);
+            float ad = get_tev_alpha_in((ae >> 4u)  & 7u, r0, r1, r2, r3, texc, rasc, ka);
+            uint abias = (ae >> 16u) & 3u;
+            bool asub = ((ae >> 18u) & 1u) != 0u;
+            bool aclamp = ((ae >> 19u) & 1u) != 0u;
+            uint ascale_bits = (ae >> 20u) & 3u;
+            uint adest = (ae >> 22u) & 3u;
+
+            float out_a;
+            if (abias == 3u) {
+                uint3 ia = uint3(saturate(ca) * 255.0f + 0.5f);
+                uint3 ib = uint3(saturate(cb) * 255.0f + 0.5f);
+                uint va, vb;
+                if (ascale_bits == 3u) {
+                    va = uint(saturate(aa) * 255.0f + 0.5f);
+                    vb = uint(saturate(ab) * 255.0f + 0.5f);
+                } else if (ascale_bits == 0u) {
+                    va = ia.r; vb = ib.r;
+                } else if (ascale_bits == 1u) {
+                    va = ia.r | (ia.g << 8u); vb = ib.r | (ib.g << 8u);
+                } else {
+                    va = ia.r | (ia.g << 8u) | (ia.b << 16u); vb = ib.r | (ib.g << 8u) | (ib.b << 16u);
+                }
+                bool cmp = asub ? (va == vb) : (va > vb);
+                out_a = ad + (cmp ? ac : 0.0f);
+            } else {
+                float amix = lerp(aa, ab, ac);
+                out_a = (ad + (asub ? -amix : amix) + kBias[abias]) * kScale[ascale_bits];
+            }
+            if (aclamp) out_a = saturate(out_a);
+
+            if (cdest == 0u) r0.rgb = out_rgb;
+            else if (cdest == 1u) r1.rgb = out_rgb;
+            else if (cdest == 2u) r2.rgb = out_rgb;
+            else r3.rgb = out_rgb;
+
+            if (adest == 0u) r0.a = out_a;
+            else if (adest == 1u) r1.a = out_a;
+            else if (adest == 2u) r2.a = out_a;
+            else r3.a = out_a;
+        }
+        out_col = saturate(r0);
+    }
+
+    uint comp0 = (alpha_cmp >> 16u) & 7u;
+    uint comp1 = (alpha_cmp >> 19u) & 7u;
+    uint logic = (alpha_cmp >> 22u) & 3u;
+    if (!(comp0 == 7u && comp1 == 7u && logic == 0u)) {
+        uint a8 = uint(saturate(out_col.a) * 255.0f + 0.5f);
+        uint ref0 = alpha_cmp & 255u;
+        uint ref1 = (alpha_cmp >> 8u) & 255u;
+        bool r0c = alpha_cmp_op(comp0, a8, ref0);
+        bool r1c = alpha_cmp_op(comp1, a8, ref1);
+        bool pass = (logic == 0u) ? (r0c && r1c) : ((logic == 1u) ? (r0c || r1c) : ((logic == 2u) ? (r0c != r1c) : (r0c == r1c)));
+        if (!pass) {
+            discard;
+        }
+    }
+
+    // GX Fog
+    uint fog_type = fog_mode & 7u;
+    if (fog_type != 0u) {
+        bool fog_ortho = (fog_mode & 8u) != 0u;
+        float z_hw = saturate(input.pos.z);
+        float ze;
+        if (fog_ortho) {
+            ze = u_fog_params.x * z_hw;
+        } else {
+            float denom = u_fog_params.y - z_hw * u_fog_params.z;
+            ze = (abs(denom) > 1e-6f) ? (u_fog_params.x / denom) : 1.0f;
+        }
+        float t = saturate(ze - u_fog_params.w);
+        float f = 0.0f;
+        if (fog_type == 2u) {
+            f = t;
+        } else if (fog_type == 4u) {
+            f = 1.0f - exp2(-8.0f * t);
+        } else if (fog_type == 5u) {
+            f = 1.0f - exp2(-8.0f * t * t);
+        } else if (fog_type == 6u) {
+            float it = 1.0f - t;
+            f = exp2(-8.0f * it);
+        } else if (fog_type == 7u) {
+            float it = 1.0f - t;
+            f = exp2(-8.0f * it * it);
+        }
+        out_col.rgb = lerp(out_col.rgb, u_fog_color.rgb, saturate(f));
+    }
+
+    return out_col;
+}
+)HLSL";
+
+struct MinimalD3DBlobVtbl {
+    HRESULT (STDMETHODCALLTYPE *QueryInterface)(void*, const void*, void**);
+    ULONG   (STDMETHODCALLTYPE *AddRef)(void*);
+    ULONG   (STDMETHODCALLTYPE *Release)(void*);
+    void*   (STDMETHODCALLTYPE *GetBufferPointer)(void*);
+    SIZE_T  (STDMETHODCALLTYPE *GetBufferSize)(void*);
+};
+struct MinimalD3DBlob {
+    const MinimalD3DBlobVtbl* lpVtbl;
+};
+
+using D3DCompileFn = HRESULT (WINAPI *)(
+    const void* src_data, SIZE_T src_size, const char* src_name,
+    const void* defines, void* include, const char* entrypoint,
+    const char* target, UINT flags1, UINT flags2,
+    MinimalD3DBlob** code, MinimalD3DBlob** error_msgs);
+
+bool compile_hlsl_dxbc(const char* src, const char* entry, const char* target,
+                       std::vector<uint8_t>& out_bytes, std::string& error_out) {
+    HMODULE mod = LoadLibraryW(L"d3dcompiler_47.dll");
+    if (!mod) {
+        error_out = "d3dcompiler_47.dll not found";
+        return false;
+    }
+    auto fn = reinterpret_cast<D3DCompileFn>(GetProcAddress(mod, "D3DCompile"));
+    if (!fn) {
+        FreeLibrary(mod);
+        error_out = "D3DCompile symbol not found in d3dcompiler_47.dll";
+        return false;
+    }
+    MinimalD3DBlob* code = nullptr;
+    MinimalD3DBlob* errs = nullptr;
+    // D3DCOMPILE_OPTIMIZATION_LEVEL3 = (1 << 15)
+    const HRESULT hr = fn(src, std::strlen(src), "gx_tev.hlsl", nullptr, nullptr,
+                          entry, target, (1u << 15u), 0u, &code, &errs);
+    if (FAILED(hr) || !code) {
+        if (errs) {
+            const char* msg = static_cast<const char*>(errs->lpVtbl->GetBufferPointer(errs));
+            const size_t len = static_cast<size_t>(errs->lpVtbl->GetBufferSize(errs));
+            error_out = std::string("HLSL compile failed (") + entry + "): " + std::string(msg, len);
+            errs->lpVtbl->Release(errs);
+        } else {
+            error_out = std::string("HLSL compile failed (") + entry + ")";
+        }
+        if (code) code->lpVtbl->Release(code);
+        FreeLibrary(mod);
+        return false;
+    }
+    const auto* ptr = static_cast<const uint8_t*>(code->lpVtbl->GetBufferPointer(code));
+    const size_t sz = static_cast<size_t>(code->lpVtbl->GetBufferSize(code));
+    out_bytes.assign(ptr, ptr + sz);
+    code->lpVtbl->Release(code);
+    if (errs) errs->lpVtbl->Release(errs);
+    FreeLibrary(mod);
+    return true;
+}
+#endif
 
 SDL_GPUCompareOp map_gx_compare(uint8_t func) noexcept {
     switch (func & 7u) {
@@ -378,26 +789,59 @@ SDL_GPUSamplerAddressMode map_gx_wrap(uint8_t mode) noexcept {
     }
 }
 
-class SdlMetalGpuBackend final : public GpuBackend {
+void compute_aspect_blit_rect(Uint32 dst_w, Uint32 dst_h, float target_aspect,
+                              Uint32& out_x, Uint32& out_y, Uint32& out_w, Uint32& out_h) noexcept {
+    const float win_aspect = static_cast<float>(dst_w) / std::max(1.0f, static_cast<float>(dst_h));
+    if (win_aspect > target_aspect) {
+        out_h = dst_h;
+        out_w = std::min<Uint32>(dst_w, std::max<Uint32>(1u, static_cast<Uint32>(std::lround(dst_h * target_aspect))));
+        out_x = (dst_w - out_w) / 2u;
+        out_y = 0u;
+    } else {
+        out_w = dst_w;
+        out_h = std::min<Uint32>(dst_h, std::max<Uint32>(1u, static_cast<Uint32>(std::lround(dst_w / target_aspect))));
+        out_x = 0u;
+        out_y = (dst_h - out_h) / 2u;
+    }
+}
+
+class SdlGpuBackend final : public GpuBackend {
 public:
-    ~SdlMetalGpuBackend() override { shutdown(); }
+    ~SdlGpuBackend() override { shutdown(); }
 
     const char* backend_name() const noexcept override {
         return device_ ? SDL_GetGPUDeviceDriver(device_) : "none";
     }
 
-    bool init(SDL_Window* window, uint32_t fb_w, uint32_t fb_h, uint32_t scale, std::string& error_out) override {
+    bool init(SDL_Window* window, uint32_t fb_w, uint32_t fb_h, uint32_t scale,
+              bool widescreen, std::string& error_out) override {
         window_ = window;
         fb_w_ = fb_w;
         fb_h_ = fb_h;
         scale_ = scale;
+        widescreen_ = widescreen;
+
+        SDL_GPUShaderFormat supported = 0;
+#if defined(__APPLE__)
+        supported |= SDL_GPU_SHADERFORMAT_MSL;
+#endif
+#if defined(_WIN32)
+        supported |= SDL_GPU_SHADERFORMAT_DXBC;
+#endif
+#if defined(CR_HAS_SPIRV_SHADERS)
+        supported |= SDL_GPU_SHADERFORMAT_SPIRV;
+#endif
+        if (supported == 0) {
+            error_out = "No GPU shader format compiled for this platform";
+            return false;
+        }
 
         if (!SDL_WasInit(SDL_INIT_VIDEO)) {
             SDL_InitSubSystem(SDL_INIT_VIDEO);
         }
-        device_ = SDL_CreateGPUDevice(SDL_GPU_SHADERFORMAT_MSL, false, nullptr);
+        device_ = SDL_CreateGPUDevice(supported, false, nullptr);
         if (!device_) {
-            error_out = std::string("SDL_CreateGPUDevice(MSL) failed: ") + SDL_GetError();
+            error_out = std::string("SDL_CreateGPUDevice failed: ") + SDL_GetError();
             return false;
         }
 
@@ -413,31 +857,7 @@ public:
                                           SDL_GPU_PRESENTMODE_VSYNC);
         }
 
-        // Compile MSL vertex and fragment shaders
-        SDL_GPUShaderCreateInfo vs_ci{};
-        vs_ci.code = reinterpret_cast<const Uint8*>(kGxMetalShaderSource);
-        vs_ci.code_size = std::strlen(kGxMetalShaderSource);
-        vs_ci.entrypoint = "vs_main";
-        vs_ci.format = SDL_GPU_SHADERFORMAT_MSL;
-        vs_ci.stage = SDL_GPU_SHADERSTAGE_VERTEX;
-        vs_ = SDL_CreateGPUShader(device_, &vs_ci);
-        if (!vs_) {
-            error_out = std::string("SDL_CreateGPUShader(VS) failed: ") + SDL_GetError();
-            shutdown();
-            return false;
-        }
-
-        SDL_GPUShaderCreateInfo fs_ci{};
-        fs_ci.code = reinterpret_cast<const Uint8*>(kGxMetalShaderSource);
-        fs_ci.code_size = std::strlen(kGxMetalShaderSource);
-        fs_ci.entrypoint = "fs_main";
-        fs_ci.format = SDL_GPU_SHADERFORMAT_MSL;
-        fs_ci.stage = SDL_GPU_SHADERSTAGE_FRAGMENT;
-        fs_ci.num_samplers = 8;
-        fs_ci.num_uniform_buffers = 1;
-        fs_ = SDL_CreateGPUShader(device_, &fs_ci);
-        if (!fs_) {
-            error_out = std::string("SDL_CreateGPUShader(FS) failed: ") + SDL_GetError();
+        if (!create_shaders(error_out)) {
             shutdown();
             return false;
         }
@@ -506,8 +926,9 @@ public:
             return false;
         }
 
-        std::printf("[GpuBackend] Hardware GPU initialized (driver=%s, %ux%u, scale=%ux)\n",
-                    SDL_GetGPUDeviceDriver(device_), fb_w_, fb_h_, scale_);
+        std::printf("[GpuBackend] Hardware GPU initialized (driver=%s, %ux%u, scale=%ux, %s)\n",
+                    SDL_GetGPUDeviceDriver(device_), fb_w_, fb_h_, scale_,
+                    widescreen_ ? "16:9" : "4:3");
         return true;
     }
 
@@ -527,6 +948,10 @@ public:
             if (t) SDL_ReleaseGPUTexture(device_, t);
         }
         tex_cache_.clear();
+        for (auto& [va, entry] : efb_texs_) {
+            if (entry.tex) SDL_ReleaseGPUTexture(device_, entry.tex);
+        }
+        efb_texs_.clear();
         for (int ws = 0; ws < 3; ++ws) {
             for (int wt = 0; wt < 3; ++wt) {
                 if (samplers_[ws][wt]) {
@@ -575,12 +1000,121 @@ public:
             return false;
         }
 
-        record_render_pass(cmd, frame, vtx_bytes);
+        record_render_passes(cmd, frame, vtx_bytes);
         present_or_readback(cmd, readback_rgba);
         return true;
     }
 
 private:
+    bool create_shaders(std::string& error_out) {
+        const SDL_GPUShaderFormat fmts = SDL_GetGPUShaderFormats(device_);
+        SDL_GPUShaderCreateInfo vs_ci{};
+        SDL_GPUShaderCreateInfo fs_ci{};
+        vs_ci.stage = SDL_GPU_SHADERSTAGE_VERTEX;
+        fs_ci.stage = SDL_GPU_SHADERSTAGE_FRAGMENT;
+        fs_ci.num_samplers = 8;
+        fs_ci.num_uniform_buffers = 1;
+
+        std::vector<uint8_t> dxbc_vs;
+        std::vector<uint8_t> dxbc_fs;
+
+#if defined(__APPLE__)
+        if (fmts & SDL_GPU_SHADERFORMAT_MSL) {
+            vs_ci.code = reinterpret_cast<const Uint8*>(kGxMetalShaderSource);
+            vs_ci.code_size = std::strlen(kGxMetalShaderSource);
+            vs_ci.entrypoint = "vs_main";
+            vs_ci.format = SDL_GPU_SHADERFORMAT_MSL;
+
+            fs_ci.code = reinterpret_cast<const Uint8*>(kGxMetalShaderSource);
+            fs_ci.code_size = std::strlen(kGxMetalShaderSource);
+            fs_ci.entrypoint = "fs_main";
+            fs_ci.format = SDL_GPU_SHADERFORMAT_MSL;
+        }
+#endif
+#if defined(CR_HAS_SPIRV_SHADERS)
+        if (!vs_ci.code && (fmts & SDL_GPU_SHADERFORMAT_SPIRV)) {
+            vs_ci.code = cr::shaders::kGxSpirvVert;
+            vs_ci.code_size = sizeof(cr::shaders::kGxSpirvVert);
+            vs_ci.entrypoint = "main";
+            vs_ci.format = SDL_GPU_SHADERFORMAT_SPIRV;
+
+            fs_ci.code = cr::shaders::kGxSpirvFrag;
+            fs_ci.code_size = sizeof(cr::shaders::kGxSpirvFrag);
+            fs_ci.entrypoint = "main";
+            fs_ci.format = SDL_GPU_SHADERFORMAT_SPIRV;
+        }
+#endif
+#if defined(_WIN32)
+        if (!vs_ci.code && (fmts & SDL_GPU_SHADERFORMAT_DXBC)) {
+            if (!compile_hlsl_dxbc(kGxHlslShaderSource, "vs_main", "vs_5_1", dxbc_vs, error_out) ||
+                !compile_hlsl_dxbc(kGxHlslShaderSource, "fs_main", "ps_5_1", dxbc_fs, error_out)) {
+                return false;
+            }
+            vs_ci.code = dxbc_vs.data();
+            vs_ci.code_size = dxbc_vs.size();
+            vs_ci.entrypoint = "vs_main";
+            vs_ci.format = SDL_GPU_SHADERFORMAT_DXBC;
+
+            fs_ci.code = dxbc_fs.data();
+            fs_ci.code_size = dxbc_fs.size();
+            fs_ci.entrypoint = "fs_main";
+            fs_ci.format = SDL_GPU_SHADERFORMAT_DXBC;
+        }
+#endif
+        (void)fmts;
+        (void)dxbc_vs;
+        (void)dxbc_fs;
+
+        if (!vs_ci.code || !fs_ci.code) {
+            error_out = "Selected GPU driver does not support any compiled shader format";
+            return false;
+        }
+
+        vs_ = SDL_CreateGPUShader(device_, &vs_ci);
+        if (!vs_) {
+            error_out = std::string("SDL_CreateGPUShader(VS) failed: ") + SDL_GetError();
+            return false;
+        }
+        fs_ = SDL_CreateGPUShader(device_, &fs_ci);
+        if (!fs_) {
+            error_out = std::string("SDL_CreateGPUShader(FS) failed: ") + SDL_GetError();
+            return false;
+        }
+        return true;
+    }
+
+    SDL_GPUTexture* ensure_efb_copy_tex(uint32_t dst_va, uint32_t w, uint32_t h) {
+        if (efb_texs_.size() > 64u && efb_texs_.find(dst_va) == efb_texs_.end()) {
+            SDL_WaitForGPUIdle(device_);
+            for (auto& [va, entry] : efb_texs_) {
+                if (entry.tex) SDL_ReleaseGPUTexture(device_, entry.tex);
+            }
+            efb_texs_.clear();
+        }
+        auto& entry = efb_texs_[dst_va];
+        if (entry.tex && entry.w == w && entry.h == h) {
+            return entry.tex;
+        }
+        if (entry.tex) {
+            SDL_WaitForGPUIdle(device_);
+            SDL_ReleaseGPUTexture(device_, entry.tex);
+            entry.tex = nullptr;
+        }
+        SDL_GPUTextureCreateInfo tci{};
+        tci.type = SDL_GPU_TEXTURETYPE_2D;
+        tci.format = SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM;
+        tci.usage = SDL_GPU_TEXTUREUSAGE_COLOR_TARGET | SDL_GPU_TEXTUREUSAGE_SAMPLER;
+        tci.width = std::max<uint32_t>(1u, w);
+        tci.height = std::max<uint32_t>(1u, h);
+        tci.layer_count_or_depth = 1;
+        tci.num_levels = 1;
+        tci.sample_count = SDL_GPU_SAMPLECOUNT_1;
+        entry.tex = SDL_CreateGPUTexture(device_, &tci);
+        entry.w = w;
+        entry.h = h;
+        return entry.tex;
+    }
+
     size_t prepare_frame_textures(const gx::FramePacket& frame, const gx::GxFifoProcessor& gx) {
         // Evict GPU texture cache BEFORE populating this frame's bindings so the frame still renders cleanly
         if (tex_cache_.size() > 4096u) {
@@ -589,6 +1123,11 @@ private:
                 if (t) SDL_ReleaseGPUTexture(device_, t);
             }
             tex_cache_.clear();
+        }
+
+        // Pre-allocate any offscreen EFB-to-texture targets requested by GXCopyTex this frame
+        for (const auto& op : frame.efb_copies) {
+            (void)ensure_efb_copy_tex(op.dst_va, op.dst_w, op.dst_h);
         }
 
         uploads_.clear();
@@ -601,6 +1140,13 @@ private:
             for (int t = 0; t < 8; ++t) {
                 if (!dc.tex_bound[t]) continue;
                 const auto& key = dc.tex_keys[t];
+                // Prefer live GPU EFB copy target when address and dimensions match
+                if (auto eit = efb_texs_.find(key.addr);
+                    eit != efb_texs_.end() && eit->second.tex &&
+                    eit->second.w == key.width && eit->second.h == key.height) {
+                    draw_gpu_texs_[di][t] = eit->second.tex;
+                    continue;
+                }
                 auto it = tex_cache_.find(key);
                 if (it != tex_cache_.end()) {
                     draw_gpu_texs_[di][t] = it->second;
@@ -679,30 +1225,36 @@ private:
         return true;
     }
 
-    void record_render_pass(SDL_GPUCommandBuffer* cmd, const gx::FramePacket& frame, size_t vtx_bytes) {
+    void record_draw_range(SDL_GPUCommandBuffer* cmd,
+                           const gx::FramePacket& frame,
+                           size_t draw_begin,
+                           size_t draw_end,
+                           size_t vtx_bytes,
+                           bool clear_targets,
+                           const float clear_col[4]) {
         SDL_GPUColorTargetInfo col_target{};
         col_target.texture = color_rt_;
         col_target.clear_color = {
-            std::clamp(frame.clear_color[0], 0.0f, 1.0f),
-            std::clamp(frame.clear_color[1], 0.0f, 1.0f),
-            std::clamp(frame.clear_color[2], 0.0f, 1.0f),
-            std::clamp(frame.clear_color[3], 0.0f, 1.0f),
+            std::clamp(clear_col[0], 0.0f, 1.0f),
+            std::clamp(clear_col[1], 0.0f, 1.0f),
+            std::clamp(clear_col[2], 0.0f, 1.0f),
+            std::clamp(clear_col[3], 0.0f, 1.0f),
         };
-        col_target.load_op = SDL_GPU_LOADOP_CLEAR;
+        col_target.load_op = clear_targets ? SDL_GPU_LOADOP_CLEAR : SDL_GPU_LOADOP_LOAD;
         col_target.store_op = SDL_GPU_STOREOP_STORE;
 
         SDL_GPUDepthStencilTargetInfo dep_target{};
         dep_target.texture = depth_rt_;
         dep_target.clear_depth = 1.0f;
-        dep_target.load_op = SDL_GPU_LOADOP_CLEAR;
-        dep_target.store_op = SDL_GPU_STOREOP_DONT_CARE;
+        dep_target.load_op = clear_targets ? SDL_GPU_LOADOP_CLEAR : SDL_GPU_LOADOP_LOAD;
+        dep_target.store_op = SDL_GPU_STOREOP_STORE;
         dep_target.stencil_load_op = SDL_GPU_LOADOP_DONT_CARE;
         dep_target.stencil_store_op = SDL_GPU_STOREOP_DONT_CARE;
 
         SDL_GPURenderPass* rp = SDL_BeginGPURenderPass(cmd, &col_target, 1, &dep_target);
         if (!rp) return;
 
-        if (vtx_bytes > 0u) {
+        if (vtx_bytes > 0u && draw_begin < draw_end) {
             SDL_GPUBufferBinding vb{vtx_buf_, 0};
             SDL_BindGPUVertexBuffers(rp, 0, &vb, 1);
 
@@ -713,7 +1265,7 @@ private:
             bool has_sc = false;
             const float sc = static_cast<float>(scale_);
 
-            for (size_t di = 0; di < frame.draws.size(); ++di) {
+            for (size_t di = draw_begin; di < draw_end; ++di) {
                 const auto& dc = frame.draws[di];
                 if (dc.vertex_count < 3u || dc.cull_mode == 3u) continue;
                 if (dc.vp_w <= 0.0f || dc.vp_h <= 0.0f) continue;
@@ -767,25 +1319,32 @@ private:
                 }
                 SDL_BindGPUFragmentSamplers(rp, 0, binds, 8);
 
-                // Push full TEV uniform buffer
+                // Push full TEV + Fog uniform buffer
                 GpuTevUniforms ubo{};
-                ubo.num_stages = dc.num_tev_stages;
-                ubo.alpha_cmp = dc.alpha_cmp;
-                ubo.tex_bound_mask = bound_mask;
+                ubo.header[0] = dc.num_tev_stages;
+                ubo.header[1] = dc.alpha_cmp;
+                ubo.header[2] = bound_mask;
+                ubo.header[3] = static_cast<uint32_t>(dc.fog_type & 7u) | (dc.fog_ortho ? 8u : 0u);
+                ubo.fog_params[0] = dc.fog_a;
+                ubo.fog_params[1] = dc.fog_b_mag;
+                ubo.fog_params[2] = dc.fog_b_scale;
+                ubo.fog_params[3] = dc.fog_c;
+                ubo.fog_color[0] = dc.fog_color[0];
+                ubo.fog_color[1] = dc.fog_color[1];
+                ubo.fog_color[2] = dc.fog_color[2];
+                ubo.fog_color[3] = 0.0f;
                 std::memcpy(ubo.tev_reg, dc.tev_reg, sizeof(ubo.tev_reg));
                 std::memcpy(ubo.konst_reg, dc.konst_reg, sizeof(ubo.konst_reg));
                 for (uint32_t s = 0; s < dc.num_tev_stages && s < 16u; ++s) {
                     const auto& stg = dc.tev_stages[s];
-                    ubo.stages[s] = {
-                        stg.color_env,
-                        stg.alpha_env,
-                        stg.tex_map,
-                        stg.tex_coord,
-                        stg.tex_enable ? 1u : 0u,
-                        stg.ras_chan,
-                        stg.kcolor_sel,
-                        stg.kalpha_sel,
-                    };
+                    ubo.stages[s].a[0] = stg.color_env;
+                    ubo.stages[s].a[1] = stg.alpha_env;
+                    ubo.stages[s].a[2] = stg.tex_map;
+                    ubo.stages[s].a[3] = stg.tex_coord;
+                    ubo.stages[s].b[0] = stg.tex_enable ? 1u : 0u;
+                    ubo.stages[s].b[1] = stg.ras_chan;
+                    ubo.stages[s].b[2] = stg.kcolor_sel;
+                    ubo.stages[s].b[3] = stg.kalpha_sel;
                 }
                 SDL_PushGPUFragmentUniformData(cmd, 0, &ubo, sizeof(ubo));
 
@@ -795,20 +1354,71 @@ private:
         SDL_EndGPURenderPass(rp);
     }
 
+    void record_render_passes(SDL_GPUCommandBuffer* cmd, const gx::FramePacket& frame, size_t vtx_bytes) {
+        size_t draw_cursor = 0u;
+        bool need_clear = true;
+        float clear_col[4] = {
+            frame.clear_color[0], frame.clear_color[1],
+            frame.clear_color[2], frame.clear_color[3],
+        };
+
+        for (const auto& op : frame.efb_copies) {
+            const size_t seg_end = std::min<size_t>(op.draw_end, frame.draws.size());
+            record_draw_range(cmd, frame, draw_cursor, seg_end, vtx_bytes, need_clear, clear_col);
+            draw_cursor = seg_end;
+
+            if (auto it = efb_texs_.find(op.dst_va); it != efb_texs_.end() && it->second.tex) {
+                const Uint32 sx = std::min<Uint32>(op.src_x * scale_, fb_w_ - 1u);
+                const Uint32 sy = std::min<Uint32>(op.src_y * scale_, fb_h_ - 1u);
+                const Uint32 sw = std::min<Uint32>(std::max<Uint32>(1u, op.src_w * scale_), fb_w_ - sx);
+                const Uint32 sh = std::min<Uint32>(std::max<Uint32>(1u, op.src_h * scale_), fb_h_ - sy);
+                SDL_GPUBlitInfo blit{};
+                blit.source.texture = color_rt_;
+                blit.source.x = sx;
+                blit.source.y = sy;
+                blit.source.w = sw;
+                blit.source.h = sh;
+                blit.destination.texture = it->second.tex;
+                blit.destination.w = it->second.w;
+                blit.destination.h = it->second.h;
+                blit.load_op = SDL_GPU_LOADOP_DONT_CARE;
+                blit.filter = SDL_GPU_FILTER_LINEAR;
+                SDL_BlitGPUTexture(cmd, &blit);
+            }
+
+            need_clear = op.clear_after;
+            if (op.clear_after) {
+                std::memcpy(clear_col, op.clear_color, sizeof(clear_col));
+            }
+        }
+
+        // Final XFB pass (always runs if we haven't rendered yet, or if more draws remain, or if last EFB copy cleared)
+        if (draw_cursor < frame.draws.size() || need_clear || frame.efb_copies.empty()) {
+            record_draw_range(cmd, frame, draw_cursor, frame.draws.size(), vtx_bytes, need_clear, clear_col);
+        }
+    }
+
     void present_or_readback(SDL_GPUCommandBuffer* cmd, std::vector<uint8_t>* readback_rgba) {
         if (window_) {
             SDL_GPUTexture* swap_tex = nullptr;
             Uint32 swap_w = 0, swap_h = 0;
             if (SDL_WaitAndAcquireGPUSwapchainTexture(cmd, window_, &swap_tex, &swap_w, &swap_h) &&
                 swap_tex && swap_w > 0u && swap_h > 0u) {
+                Uint32 dx = 0, dy = 0, dw = swap_w, dh = swap_h;
+                const float target_aspect = widescreen_ ? (16.0f / 9.0f) : (4.0f / 3.0f);
+                compute_aspect_blit_rect(swap_w, swap_h, target_aspect, dx, dy, dw, dh);
+
                 SDL_GPUBlitInfo blit{};
                 blit.source.texture = color_rt_;
                 blit.source.w = fb_w_;
                 blit.source.h = fb_h_;
                 blit.destination.texture = swap_tex;
-                blit.destination.w = swap_w;
-                blit.destination.h = swap_h;
-                blit.load_op = SDL_GPU_LOADOP_DONT_CARE;
+                blit.destination.x = dx;
+                blit.destination.y = dy;
+                blit.destination.w = dw;
+                blit.destination.h = dh;
+                blit.load_op = SDL_GPU_LOADOP_CLEAR;
+                blit.clear_color = {0.0f, 0.0f, 0.0f, 1.0f};
                 blit.filter = SDL_GPU_FILTER_LINEAR;
                 SDL_BlitGPUTexture(cmd, &blit);
             }
@@ -850,8 +1460,6 @@ private:
                 }
             }
         } else if (!window_) {
-            // Pipelined headless GPU fence: submit frame N, then wait on frame N-1 so
-            // GPU work executes in full while overlapping with CPU work (matching windowed mode).
             SDL_GPUFence* fence = SDL_SubmitGPUCommandBufferAndAcquireFence(cmd);
             if (prev_fence_) {
                 SDL_WaitForGPUFences(device_, true, &prev_fence_, 1);
@@ -982,7 +1590,6 @@ private:
         ctd.format = SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM;
         ctd.blend_state.enable_blend = dc.blend_enable || dc.blend_subtract;
         if (dc.blend_subtract) {
-            // GX_BM_SUBTRACT computes dst - src ignoring src/dst factors
             ctd.blend_state.src_color_blendfactor = SDL_GPU_BLENDFACTOR_ONE;
             ctd.blend_state.dst_color_blendfactor = SDL_GPU_BLENDFACTOR_ONE;
             ctd.blend_state.color_blend_op = SDL_GPU_BLENDOP_REVERSE_SUBTRACT;
@@ -1014,7 +1621,6 @@ private:
         pci.primitive_type = SDL_GPU_PRIMITIVETYPE_TRIANGLELIST;
         pci.rasterizer_state.fill_mode = SDL_GPU_FILLMODE_FILL;
         pci.rasterizer_state.front_face = SDL_GPU_FRONTFACE_CLOCKWISE;
-        // Hardware BP 0x00 cull_mode: 0=NONE, 1=BACK, 2=FRONT
         if (dc.cull_mode == 1u) pci.rasterizer_state.cull_mode = SDL_GPU_CULLMODE_BACK;
         else if (dc.cull_mode == 2u) pci.rasterizer_state.cull_mode = SDL_GPU_CULLMODE_FRONT;
         else pci.rasterizer_state.cull_mode = SDL_GPU_CULLMODE_NONE;
@@ -1043,6 +1649,7 @@ private:
     uint32_t fb_w_ = 640;
     uint32_t fb_h_ = 480;
     uint32_t scale_ = 1;
+    bool widescreen_ = false;
 
     SDL_GPUShader* vs_ = nullptr;
     SDL_GPUShader* fs_ = nullptr;
@@ -1064,18 +1671,24 @@ private:
         SDL_GPUTexture* gpu_tex;
         const gx::DecodedTexture* cpu_tex;
     };
+    struct EfbTextureEntry {
+        SDL_GPUTexture* tex = nullptr;
+        uint32_t w = 0;
+        uint32_t h = 0;
+    };
     std::vector<PendingTex> uploads_;
     std::vector<std::array<SDL_GPUTexture*, 8>> draw_gpu_texs_;
 
     std::unordered_map<uint64_t, SDL_GPUGraphicsPipeline*> pipelines_;
     std::unordered_map<gx::TextureKey, SDL_GPUTexture*, gx::TextureKeyHash> tex_cache_;
+    std::unordered_map<uint32_t, EfbTextureEntry> efb_texs_;
 };
 
 } // namespace
 
 std::unique_ptr<GpuBackend> create_sdl_gpu_backend() {
-#if defined(__APPLE__)
-    return std::make_unique<SdlMetalGpuBackend>();
+#if defined(__APPLE__) || defined(_WIN32) || defined(CR_HAS_SPIRV_SHADERS)
+    return std::make_unique<SdlGpuBackend>();
 #else
     return nullptr;
 #endif

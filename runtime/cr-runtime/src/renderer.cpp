@@ -385,6 +385,51 @@ inline void blend_pixel(const gx::DrawCall& dc, bool fast_src_alpha_blend,
     }
 }
 
+inline void apply_gx_fog(const gx::DrawCall& dc, float z_hw, float src[4]) noexcept {
+    if (dc.fog_type == 0u) return;
+    const float zc = std::clamp(z_hw, 0.0f, 1.0f);
+    float ze = 0.0f;
+    if (dc.fog_ortho) {
+        ze = dc.fog_a * zc;
+    } else {
+        const float denom = dc.fog_b_mag - zc * dc.fog_b_scale;
+        ze = (std::fabs(denom) > 1e-6f) ? (dc.fog_a / denom) : 1.0f;
+    }
+    const float t = std::clamp(ze - dc.fog_c, 0.0f, 1.0f);
+    float f = 0.0f;
+    switch (dc.fog_type) {
+        case 2u: f = t; break;
+        case 4u: f = 1.0f - std::exp2(-8.0f * t); break;
+        case 5u: f = 1.0f - std::exp2(-8.0f * t * t); break;
+        case 6u: { const float it = 1.0f - t; f = std::exp2(-8.0f * it); break; }
+        case 7u: { const float it = 1.0f - t; f = std::exp2(-8.0f * it * it); break; }
+        default: return;
+    }
+    f = std::clamp(f, 0.0f, 1.0f);
+    const float inv_f = 1.0f - f;
+    src[0] = src[0] * inv_f + dc.fog_color[0] * f;
+    src[1] = src[1] * inv_f + dc.fog_color[1] * f;
+    src[2] = src[2] * inv_f + dc.fog_color[2] * f;
+}
+
+inline void compute_present_rect(float win_w, float win_h, float target_aspect,
+                                 float& out_x, float& out_y, float& out_w, float& out_h) noexcept {
+    const float safe_w = std::max(1.0f, win_w);
+    const float safe_h = std::max(1.0f, win_h);
+    const float win_aspect = safe_w / safe_h;
+    if (win_aspect > target_aspect) {
+        out_h = safe_h;
+        out_w = std::min(safe_w, safe_h * target_aspect);
+        out_x = (safe_w - out_w) * 0.5f;
+        out_y = 0.0f;
+    } else {
+        out_w = safe_w;
+        out_h = std::min(safe_h, safe_w / target_aspect);
+        out_x = 0.0f;
+        out_y = (safe_h - out_h) * 0.5f;
+    }
+}
+
 inline gx::DrawVertex lerp_vertex(const gx::DrawVertex& a, const gx::DrawVertex& b, float t) noexcept {
     gx::DrawVertex o;
     o.x = a.x + (b.x - a.x) * t;
@@ -546,7 +591,7 @@ bool GxRenderer::init(const RendererConfig& cfg, std::string& error_out) {
         if (auto candidate = create_sdl_gpu_backend()) {
             std::string gerr;
             const bool had_video = SDL_WasInit(SDL_INIT_VIDEO) != 0;
-            if (candidate->init(window_, fb_w_, fb_h_, scale, gerr)) {
+            if (candidate->init(window_, fb_w_, fb_h_, scale, cfg_.widescreen, gerr)) {
                 if (!had_video && SDL_WasInit(SDL_INIT_VIDEO)) {
                     sdl_video_inited_ = true;
                 }
@@ -601,6 +646,7 @@ bool GxRenderer::init(const RendererConfig& cfg, std::string& error_out) {
 
 void GxRenderer::shutdown() {
     stop_worker_pool();
+    sw_efb_texs_.clear();
     if (gpu_) {
         gpu_->shutdown();
         gpu_.reset();
@@ -628,11 +674,76 @@ void GxRenderer::shutdown() {
     initialized_ = false;
 }
 
+void GxRenderer::clear_software_targets(const float clear_col[4]) {
+    const uint8_t cr = static_cast<uint8_t>(std::clamp(clear_col[0], 0.0f, 1.0f) * 255.0f);
+    const uint8_t cg = static_cast<uint8_t>(std::clamp(clear_col[1], 0.0f, 1.0f) * 255.0f);
+    const uint8_t cb = static_cast<uint8_t>(std::clamp(clear_col[2], 0.0f, 1.0f) * 255.0f);
+    const uint8_t ca = static_cast<uint8_t>(std::clamp(clear_col[3], 0.0f, 1.0f) * 255.0f);
+    const uint32_t clear_rgba = static_cast<uint32_t>(cr) |
+                                (static_cast<uint32_t>(cg) << 8u) |
+                                (static_cast<uint32_t>(cb) << 16u) |
+                                (static_cast<uint32_t>(ca) << 24u);
+    auto* px32 = reinterpret_cast<uint32_t*>(color_buf_.data());
+    std::fill_n(px32, static_cast<size_t>(fb_w_) * fb_h_, clear_rgba);
+    std::fill(depth_buf_.begin(), depth_buf_.end(), 1.0f);
+}
+
+void GxRenderer::run_software_pass(size_t draw_begin, size_t draw_end) {
+    if (draw_begin >= draw_end) {
+        return;
+    }
+    cur_draw_begin_ = draw_begin;
+    cur_draw_end_ = draw_end;
+    if (!pool_threads_.empty()) {
+        const uint32_t total_threads = static_cast<uint32_t>(pool_threads_.size()) + 1u;
+        const int rows_per_band = static_cast<int>((fb_h_ + total_threads - 1u) / total_threads);
+        {
+            std::lock_guard<std::mutex> lk(pool_mtx_);
+            pool_active_ = static_cast<uint32_t>(pool_threads_.size());
+            ++pool_gen_;
+        }
+        pool_cv_.notify_all();
+        render_software_band(0, std::min(static_cast<int>(fb_h_), rows_per_band));
+        {
+            std::unique_lock<std::mutex> lk(pool_mtx_);
+            pool_done_cv_.wait(lk, [&]() { return pool_active_ == 0u; });
+        }
+    } else {
+        render_software_band(0, static_cast<int>(fb_h_));
+    }
+}
+
+void GxRenderer::capture_software_efb(const gx::EfbCopyOp& op) {
+    if (op.dst_w == 0u || op.dst_h == 0u || fb_w_ == 0u || fb_h_ == 0u) return;
+    if (sw_efb_texs_.size() > 64u && sw_efb_texs_.find(op.dst_va) == sw_efb_texs_.end()) {
+        sw_efb_texs_.clear();
+    }
+    auto& tex = sw_efb_texs_[op.dst_va];
+    tex.width = static_cast<uint16_t>(op.dst_w);
+    tex.height = static_cast<uint16_t>(op.dst_h);
+    tex.rgba8.resize(static_cast<size_t>(op.dst_w) * op.dst_h * 4u);
+
+    const uint32_t sx0 = std::min<uint32_t>(op.src_x * cfg_.render_scale, fb_w_ - 1u);
+    const uint32_t sy0 = std::min<uint32_t>(op.src_y * cfg_.render_scale, fb_h_ - 1u);
+    const uint32_t sw = std::min<uint32_t>(std::max<uint32_t>(1u, op.src_w * cfg_.render_scale), fb_w_ - sx0);
+    const uint32_t sh = std::min<uint32_t>(std::max<uint32_t>(1u, op.src_h * cfg_.render_scale), fb_h_ - sy0);
+
+    for (uint32_t y = 0; y < op.dst_h; ++y) {
+        const uint32_t sy = sy0 + (y * sh) / op.dst_h;
+        const uint8_t* src_row = color_buf_.data() + static_cast<size_t>(sy) * fb_w_ * 4u;
+        uint8_t* dst_row = tex.rgba8.data() + static_cast<size_t>(y) * op.dst_w * 4u;
+        for (uint32_t x = 0; x < op.dst_w; ++x) {
+            const uint32_t sx = sx0 + (x * sw) / op.dst_w;
+            std::memcpy(dst_row + x * 4u, src_row + sx * 4u, 4u);
+        }
+    }
+}
+
 void GxRenderer::render_software_band(int band_y0, int band_y1) {
     const auto& frame = *cur_frame_;
     const gx::DrawVertex* verts = frame.vertices.data();
-    const size_t nd = frame.draws.size();
-    for (size_t di = 0; di < nd; ++di) {
+    const size_t nd = std::min(cur_draw_end_, frame.draws.size());
+    for (size_t di = cur_draw_begin_; di < nd; ++di) {
         rasterize_draw(verts, frame.draws[di], cur_draw_texs_[di].data(), band_y0, band_y1);
     }
 }
@@ -848,6 +959,10 @@ void GxRenderer::rasterize_draw(const gx::DrawVertex* verts,
                         continue;
                     }
 
+                    if (dc.fog_type != 0u) {
+                        apply_gx_fog(dc, z, src);
+                    }
+
                     if (dc.depth_enable && dc.depth_write) {
                         depth_buf_[pidx] = z;
                     }
@@ -918,49 +1033,43 @@ bool GxRenderer::render_and_present(const gx::FramePacket& frame, const gx::GxFi
         return true;
     }
 
-    // Fast 32-bit RGBA clear (software fallback)
-    const uint8_t cr = static_cast<uint8_t>(std::clamp(frame.clear_color[0], 0.0f, 1.0f) * 255.0f);
-    const uint8_t cg = static_cast<uint8_t>(std::clamp(frame.clear_color[1], 0.0f, 1.0f) * 255.0f);
-    const uint8_t cb = static_cast<uint8_t>(std::clamp(frame.clear_color[2], 0.0f, 1.0f) * 255.0f);
-    const uint8_t ca = static_cast<uint8_t>(std::clamp(frame.clear_color[3], 0.0f, 1.0f) * 255.0f);
-    const uint32_t clear_rgba = static_cast<uint32_t>(cr) |
-                                (static_cast<uint32_t>(cg) << 8u) |
-                                (static_cast<uint32_t>(cb) << 16u) |
-                                (static_cast<uint32_t>(ca) << 24u);
-    auto* px32 = reinterpret_cast<uint32_t*>(color_buf_.data());
-    std::fill_n(px32, static_cast<size_t>(fb_w_) * fb_h_, clear_rgba);
-    std::fill(depth_buf_.begin(), depth_buf_.end(), 1.0f);
-
-    // Pre-decode textures referenced this frame on main thread (reusing vector capacity)
+    // Software fallback (supports multi-pass GXCopyTex EFB captures + parallel band rasterization)
     cur_frame_ = &frame;
     cur_draw_texs_.resize(frame.draws.size());
-    for (size_t di = 0; di < frame.draws.size(); ++di) {
-        const auto& dc = frame.draws[di];
-        cur_draw_texs_[di].fill(nullptr);
-        for (int t = 0; t < 8; ++t) {
-            if (dc.tex_bound[t]) {
-                cur_draw_texs_[di][t] = gx.get_or_decode_texture(dc.tex_keys[t]);
+
+    auto bind_draw_range_texs = [&](size_t begin_i, size_t end_i) {
+        for (size_t di = begin_i; di < end_i; ++di) {
+            const auto& dc = frame.draws[di];
+            cur_draw_texs_[di].fill(nullptr);
+            for (int t = 0; t < 8; ++t) {
+                if (!dc.tex_bound[t]) continue;
+                const auto& key = dc.tex_keys[t];
+                if (auto eit = sw_efb_texs_.find(key.addr);
+                    eit != sw_efb_texs_.end() &&
+                    eit->second.width == key.width && eit->second.height == key.height) {
+                    cur_draw_texs_[di][t] = &eit->second;
+                } else {
+                    cur_draw_texs_[di][t] = gx.get_or_decode_texture(key);
+                }
             }
         }
-    }
+    };
 
-    // Wake persistent worker pool for parallel horizontal band rasterization
-    if (!pool_threads_.empty() && !frame.draws.empty()) {
-        const uint32_t total_threads = static_cast<uint32_t>(pool_threads_.size()) + 1u;
-        const int rows_per_band = static_cast<int>((fb_h_ + total_threads - 1u) / total_threads);
-        {
-            std::lock_guard<std::mutex> lk(pool_mtx_);
-            pool_active_ = static_cast<uint32_t>(pool_threads_.size());
-            ++pool_gen_;
+    clear_software_targets(frame.clear_color);
+    size_t draw_cursor = 0u;
+    for (const auto& op : frame.efb_copies) {
+        const size_t seg_end = std::min<size_t>(op.draw_end, frame.draws.size());
+        bind_draw_range_texs(draw_cursor, seg_end);
+        run_software_pass(draw_cursor, seg_end);
+        capture_software_efb(op);
+        draw_cursor = seg_end;
+        if (op.clear_after) {
+            clear_software_targets(op.clear_color);
         }
-        pool_cv_.notify_all();
-        render_software_band(0, std::min(static_cast<int>(fb_h_), rows_per_band));
-        {
-            std::unique_lock<std::mutex> lk(pool_mtx_);
-            pool_done_cv_.wait(lk, [&]() { return pool_active_ == 0u; });
-        }
-    } else {
-        render_software_band(0, static_cast<int>(fb_h_));
+    }
+    if (draw_cursor < frame.draws.size()) {
+        bind_draw_range_texs(draw_cursor, frame.draws.size());
+        run_software_pass(draw_cursor, frame.draws.size());
     }
 
     if (want_dump && save_ppm(cfg_.dump_path)) {
@@ -976,7 +1085,14 @@ bool GxRenderer::render_and_present(const gx::FramePacket& frame, const gx::GxFi
         SDL_UpdateTexture(sdl_texture_, nullptr, color_buf_.data(), static_cast<int>(fb_w_ * 4u));
         SDL_SetRenderDrawColor(sdl_renderer_, 0, 0, 0, 255);
         SDL_RenderClear(sdl_renderer_);
-        SDL_RenderTexture(sdl_renderer_, sdl_texture_, nullptr, nullptr);
+        int out_w = static_cast<int>(fb_w_);
+        int out_h = static_cast<int>(fb_h_);
+        SDL_GetCurrentRenderOutputSize(sdl_renderer_, &out_w, &out_h);
+        SDL_FRect dst_rect{};
+        const float target_aspect = cfg_.widescreen ? (16.0f / 9.0f) : (4.0f / 3.0f);
+        compute_present_rect(static_cast<float>(out_w), static_cast<float>(out_h), target_aspect,
+                             dst_rect.x, dst_rect.y, dst_rect.w, dst_rect.h);
+        SDL_RenderTexture(sdl_renderer_, sdl_texture_, nullptr, &dst_rect);
         SDL_RenderPresent(sdl_renderer_);
     }
 
@@ -1027,8 +1143,12 @@ void GxRenderer::update_input_from_sdl() {
     if (window_) {
         SDL_GetWindowSize(window_, &win_w, &win_h);
     }
-    const float mouse_ir_x = std::clamp((mx / std::max(1, win_w)) * 2.0f - 1.0f, -1.0f, 1.0f);
-    const float mouse_ir_y = std::clamp((my / std::max(1, win_h)) * 2.0f - 1.0f, -1.0f, 1.0f);
+    float pr_x = 0.0f, pr_y = 0.0f, pr_w = static_cast<float>(std::max(1, win_w)), pr_h = static_cast<float>(std::max(1, win_h));
+    const float target_aspect = cfg_.widescreen ? (16.0f / 9.0f) : (4.0f / 3.0f);
+    compute_present_rect(static_cast<float>(std::max(1, win_w)), static_cast<float>(std::max(1, win_h)),
+                         target_aspect, pr_x, pr_y, pr_w, pr_h);
+    const float mouse_ir_x = std::clamp(((mx - pr_x) / std::max(1.0f, pr_w)) * 2.0f - 1.0f, -1.0f, 1.0f);
+    const float mouse_ir_y = std::clamp(((my - pr_y) / std::max(1.0f, pr_h)) * 2.0f - 1.0f, -1.0f, 1.0f);
     st.ir_x = use_gp_ir_ ? gp_ir_x_ : mouse_ir_x;
     st.ir_y = use_gp_ir_ ? gp_ir_y_ : mouse_ir_y;
 
