@@ -5,6 +5,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
 #include <limits>
 #include <sstream>
 #include <string>
@@ -13,10 +14,12 @@
 #include "analyzer.hpp"
 #include "cr/audio.hpp"
 #include "cr/dispatch.hpp"
+#include "cr/gpu_backend.hpp"
 #include "cr/gx.hpp"
 #include "cr/hle_nand.hpp"
 #include "cr/memory.hpp"
 #include "cr/ppc_context.hpp"
+#include "cr/wii_loader.hpp"
 #include "lifter.hpp"
 
 namespace {
@@ -679,6 +682,309 @@ void test_gx_disp_rect_swap_and_invalidation() {
     }
 }
 
+void test_wii_loader_case_insensitive() {
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    const fs::path tmp_root = fs::temp_directory_path(ec) / "cr_unit_test_wii_loader_ci";
+    fs::remove_all(tmp_root, ec);
+
+    const fs::path sys_dir = tmp_root / "SYS";
+    const fs::path audio_dir = tmp_root / "FILES" / "Audio";
+    CHECK(fs::create_directories(sys_dir, ec));
+    CHECK(fs::create_directories(audio_dir, ec));
+
+    auto write_be32 = [](std::vector<uint8_t>& buf, size_t off, uint32_t v) {
+        buf[off + 0] = static_cast<uint8_t>((v >> 24u) & 0xFFu);
+        buf[off + 1] = static_cast<uint8_t>((v >> 16u) & 0xFFu);
+        buf[off + 2] = static_cast<uint8_t>((v >> 8u) & 0xFFu);
+        buf[off + 3] = static_cast<uint8_t>(v & 0xFFu);
+    };
+    auto write_file = [](const fs::path& p, const void* data, size_t sz) {
+        std::ofstream f(p, std::ios::binary);
+        f.write(static_cast<const char*>(data), static_cast<std::streamsize>(sz));
+        return static_cast<bool>(f);
+    };
+
+    // Minimal valid MAIN.DOL: 0x100 header + 4-byte text0 at 0x80004000 (`blr`)
+    std::vector<uint8_t> dol(0x104u, 0u);
+    write_be32(dol, 0x00u, 0x100u);      // text0 file offset
+    write_be32(dol, 0x48u, 0x80004000u); // text0 load addr
+    write_be32(dol, 0x90u, 4u);          // text0 size
+    write_be32(dol, 0xE0u, 0x80004000u); // entry point
+    write_be32(dol, 0x100u, 0x4E800020u); // blr
+    CHECK(write_file(sys_dir / "MAIN.DOL", dol.data(), dol.size()));
+
+    // Minimal BOOT.BIN
+    std::vector<uint8_t> boot(0x440u, 0u);
+    std::memcpy(boot.data(), "R7CJ01", 6u);
+    CHECK(write_file(sys_dir / "BOOT.BIN", boot.data(), boot.size()));
+
+    // Minimal FST.BIN: root(0), dir "audio"(1), file "test.brstm"(2)
+    const char strtab[] = "audio\0test.brstm";
+    std::vector<uint8_t> fst(3u * 12u + sizeof(strtab), 0u);
+    // Entry 0: root dir, num_entries = 3
+    write_be32(fst, 0u, 0x01000000u);
+    write_be32(fst, 4u, 0u);
+    write_be32(fst, 8u, 3u);
+    // Entry 1: dir "audio" (str_off=0), parent=0, next=3
+    write_be32(fst, 12u, 0x01000000u);
+    write_be32(fst, 16u, 0u);
+    write_be32(fst, 20u, 3u);
+    // Entry 2: file "test.brstm" (str_off=6), fst_offset=0x100, size=5
+    write_be32(fst, 24u, 6u);
+    write_be32(fst, 28u, 0x100u);
+    write_be32(fst, 32u, 5u);
+    std::memcpy(fst.data() + 36u, strtab, sizeof(strtab));
+    CHECK(write_file(sys_dir / "FST.BIN", fst.data(), fst.size()));
+
+    // Mixed-case host file matching lowercase FST entry "/audio/test.brstm"
+    const char payload[] = "HELLO";
+    CHECK(write_file(audio_dir / "Test.BRSTM", payload, 5u));
+
+    cr::Memory mem;
+    cr::WiiBootImage img;
+    std::string err;
+    CHECK(cr::load_wii_data_dir(tmp_root.string(), mem, img, err));
+    CHECK(img.entry_point == 0x80004000u);
+    CHECK(mem.read32(0x80004000u) == 0x4E800020u);
+
+    const int32_t entry_num = img.lookup_path("/audio/test.brstm");
+    CHECK(entry_num == 2);
+    const cr::FstEntry* ent = img.get_entry(entry_num);
+    CHECK(ent != nullptr);
+    if (ent) {
+        CHECK(fs::exists(ent->host_path, ec));
+        CHECK(fs::path(ent->host_path).filename() == "Test.BRSTM");
+    }
+
+    fs::remove_all(tmp_root, ec);
+}
+
+void test_gpu_backend_render_and_tev() {
+    auto gpu = cr::create_sdl_gpu_backend();
+    if (!gpu) {
+        std::printf("[test_gpu_backend_render_and_tev] skipped (no SDL GPU backend)\n");
+        return;
+    }
+
+    constexpr uint32_t kW = 64u;
+    constexpr uint32_t kH = 64u;
+    std::string err;
+    if (!gpu->init(nullptr, kW, kH, 1u, false, err)) {
+        std::printf("[test_gpu_backend_render_and_tev] skipped (%s)\n", err.c_str());
+        return;
+    }
+    std::printf("[test_gpu_backend_render_and_tev] running on GPU driver=%s\n", gpu->backend_name());
+
+    cr::Memory mem;
+    cr::gx::GxFifoProcessor gx(mem);
+    std::vector<uint8_t> rgba;
+
+    auto make_frame = [&](float cr_r, float cr_g, float cr_b, float cr_a) {
+        cr::gx::FramePacket fp;
+        fp.disp_src_x = 0u;
+        fp.disp_src_y = 0u;
+        fp.disp_src_w = kW;
+        fp.disp_src_h = kH;
+        fp.clear_color[0] = cr_r;
+        fp.clear_color[1] = cr_g;
+        fp.clear_color[2] = cr_b;
+        fp.clear_color[3] = cr_a;
+        return fp;
+    };
+    auto make_dc = [&](uint32_t first_vtx, uint32_t vtx_count) {
+        cr::gx::DrawCall dc;
+        dc.first_vertex = first_vtx;
+        dc.vertex_count = vtx_count;
+        dc.vp_x = 0.0f;
+        dc.vp_y = 0.0f;
+        dc.vp_w = static_cast<float>(kW);
+        dc.vp_h = static_cast<float>(kH);
+        dc.scissor_x = 0u;
+        dc.scissor_y = 0u;
+        dc.scissor_w = kW;
+        dc.scissor_h = kH;
+        dc.cull_mode = 0u;
+        return dc;
+    };
+    auto push_quad = [](std::vector<cr::gx::DrawVertex>& verts, float z,
+                        float r, float g, float b, float a, uint32_t uv_slot = 0u) {
+        auto mk = [&](float x, float y, float u, float v) {
+            cr::gx::DrawVertex dv;
+            dv.x = x; dv.y = y; dv.z = z; dv.w = 1.0f;
+            dv.r = r; dv.g = g; dv.b = b; dv.a = a;
+            dv.u[uv_slot] = u;
+            dv.v[uv_slot] = v;
+            return dv;
+        };
+        const auto tl = mk(-1.0f,  1.0f, 0.0f, 0.0f);
+        const auto tr = mk( 1.0f,  1.0f, 1.0f, 0.0f);
+        const auto br = mk( 1.0f, -1.0f, 1.0f, 1.0f);
+        const auto bl = mk(-1.0f, -1.0f, 0.0f, 1.0f);
+        verts.push_back(tl); verts.push_back(tr); verts.push_back(br);
+        verts.push_back(tl); verts.push_back(br); verts.push_back(bl);
+    };
+    auto px_near = [&](uint32_t x, uint32_t y, int er, int eg, int eb, int ea, int tol = 4) {
+        const size_t idx = (static_cast<size_t>(y) * kW + x) * 4u;
+        if (idx + 3u >= rgba.size()) return false;
+        return std::abs(static_cast<int>(rgba[idx + 0u]) - er) <= tol &&
+               std::abs(static_cast<int>(rgba[idx + 1u]) - eg) <= tol &&
+               std::abs(static_cast<int>(rgba[idx + 2u]) - eb) <= tol &&
+               std::abs(static_cast<int>(rgba[idx + 3u]) - ea) <= tol;
+    };
+    auto write_solid_rgba8_4x4 = [&](uint32_t va, uint8_t r, uint8_t g, uint8_t b, uint8_t a) {
+        for (uint32_t i = 0; i < 16u; ++i) {
+            mem.write8(va + i * 2u + 0u, a);
+            mem.write8(va + i * 2u + 1u, r);
+            mem.write8(va + 32u + i * 2u + 0u, g);
+            mem.write8(va + 32u + i * 2u + 1u, b);
+        }
+    };
+
+    // 1. Clear color
+    {
+        auto fp = make_frame(0.25f, 0.50f, 0.75f, 1.0f);
+        CHECK(gpu->render_frame(fp, gx, &rgba));
+        CHECK(rgba.size() == kW * kH * 4u);
+        CHECK(px_near(32u, 32u, 64, 128, 191, 255));
+    }
+
+    // 2. PassColor + Y-up + CW front-face with backface culling
+    {
+        auto fp = make_frame(0.0f, 0.0f, 0.25f, 1.0f);
+        cr::gx::DrawVertex v0, v1, v2;
+        v0.x = -0.8f; v0.y = 0.9f; v0.z = -0.5f; v0.r = 1.0f; v0.g = 0.0f; v0.b = 0.0f; v0.a = 1.0f;
+        v1.x =  0.8f; v1.y = 0.9f; v1.z = -0.5f; v1.r = 1.0f; v1.g = 0.0f; v1.b = 0.0f; v1.a = 1.0f;
+        v2.x =  0.0f; v2.y = 0.1f; v2.z = -0.5f; v2.r = 1.0f; v2.g = 0.0f; v2.b = 0.0f; v2.a = 1.0f;
+        fp.vertices = {v0, v1, v2};
+        auto dc = make_dc(0u, 3u);
+        dc.cull_mode = 1u; // BACK
+        dc.num_tev_stages = 1u;
+        dc.tev_stages[0].color_env = cr::gx::kTevColorPassRas;
+        dc.tev_stages[0].alpha_env = cr::gx::kTevAlphaPassRas;
+        fp.draws.push_back(dc);
+
+        CHECK(gpu->render_frame(fp, gx, &rgba));
+        CHECK(px_near(32u, 14u, 255, 0, 0, 255)); // Inside upper triangle
+        CHECK(px_near(32u, 52u, 0, 0, 64, 255));  // Outside (clear color)
+    }
+
+    // 3. ModulateTex0 fast path + RGBA8 texture upload
+    {
+        const uint32_t tex0_va = 0x80200000u;
+        write_solid_rgba8_4x4(tex0_va, 0x00u, 0xFFu, 0x40u, 0xFFu);
+
+        auto fp = make_frame(0.0f, 0.0f, 0.0f, 1.0f);
+        push_quad(fp.vertices, -0.5f, 1.0f, 0.5f, 1.0f, 1.0f, 0u);
+        auto dc = make_dc(0u, 6u);
+        dc.tex_bound[0] = true;
+        dc.tex_keys[0] = cr::gx::TextureKey{tex0_va, 4u, 4u, 6u, 0u, 0u, 0u};
+        dc.tex_data_hash[0] = 0x11111111u;
+        dc.num_tev_stages = 1u;
+        dc.tev_stages[0].color_env = cr::gx::kTevColorModTexRas;
+        dc.tev_stages[0].alpha_env = cr::gx::kTevAlphaModTexRas;
+        dc.tev_stages[0].tex_enable = true;
+        dc.tev_stages[0].tex_map = 0u;
+        dc.tev_stages[0].tex_coord = 0u;
+        fp.draws.push_back(dc);
+
+        CHECK(gpu->render_frame(fp, gx, &rgba));
+        CHECK(px_near(32u, 32u, 0, 128, 64, 255));
+    }
+
+    // 4. NW4R 2-stage TEV fast path + alpha_cmp discard
+    {
+        auto fp = make_frame(0.0f, 0.0f, 0.0f, 1.0f);
+        push_quad(fp.vertices, -0.5f, 0.5f, 0.25f, 0.0f, 0.2f, 0u);
+        push_quad(fp.vertices, -0.5f, 1.0f, 1.0f, 1.0f, 0.1f, 0u);
+
+        auto dc0 = make_dc(0u, 6u);
+        dc0.num_tev_stages = 2u;
+        dc0.tev_stages[0].color_env = cr::gx::kTevColorModTexRas;
+        dc0.tev_stages[0].alpha_env = cr::gx::kTevAlphaModTexRas;
+        dc0.tev_stages[0].tex_enable = false;
+        dc0.tev_stages[1].color_env = cr::gx::kTevColorNw4rKonstC1;
+        dc0.tev_stages[1].alpha_env = cr::gx::kTevAlphaNw4rPassPrev;
+        dc0.tev_stages[1].tex_enable = false;
+        dc0.tev_stages[1].kcolor_sel = 12u; // konst_reg[0]
+        dc0.konst_reg[0][0] = 0.25f;
+        dc0.konst_reg[0][1] = 0.10f;
+        dc0.konst_reg[0][2] = 0.50f;
+        dc0.konst_reg[0][3] = 1.00f;
+        dc0.tev_reg[2][0] = 1.0f;
+        dc0.tev_reg[2][1] = 1.0f;
+        dc0.tev_reg[2][2] = 1.0f;
+        dc0.tev_reg[2][3] = 1.0f;
+        fp.draws.push_back(dc0);
+
+        auto dc1 = make_dc(6u, 6u);
+        dc1.num_tev_stages = 1u;
+        dc1.tev_stages[0].color_env = cr::gx::kTevColorPassRas;
+        dc1.tev_stages[0].alpha_env = cr::gx::kTevAlphaPassRas;
+        // Alpha compare: (a > 128) AND ALWAYS -> alpha=0.1 (~25) must discard!
+        dc1.alpha_cmp = (4u << 16u) | (7u << 19u) | 128u;
+        fp.draws.push_back(dc1);
+
+        CHECK(gpu->render_frame(fp, gx, &rgba));
+        CHECK(px_near(32u, 32u, 191, 89, 128, 51));
+    }
+
+    // 5. Depth test (Wii NDC Z [-1 near .. 0 far] -> Vulkan [0 near .. 1 far])
+    {
+        auto fp = make_frame(0.0f, 0.0f, 0.0f, 1.0f);
+        push_quad(fp.vertices, -0.8f, 1.0f, 0.0f, 0.0f, 1.0f, 0u); // Near red (z=0.2)
+        push_quad(fp.vertices, -0.2f, 0.0f, 0.0f, 1.0f, 1.0f, 0u); // Far blue (z=0.8)
+
+        auto make_depth_dc = [&](uint32_t first) {
+            auto dc = make_dc(first, 6u);
+            dc.depth_enable = true;
+            dc.depth_write = true;
+            dc.depth_func = 3u; // LEQUAL
+            dc.num_tev_stages = 1u;
+            dc.tev_stages[0].color_env = cr::gx::kTevColorPassRas;
+            dc.tev_stages[0].alpha_env = cr::gx::kTevAlphaPassRas;
+            return dc;
+        };
+        fp.draws.push_back(make_depth_dc(0u));
+        fp.draws.push_back(make_depth_dc(6u));
+
+        CHECK(gpu->render_frame(fp, gx, &rgba));
+        CHECK(px_near(32u, 32u, 255, 0, 0, 255));
+    }
+
+    // 6. General TEV loop sampling tex1 + konst_reg[1]
+    {
+        const uint32_t tex1_va = 0x80210000u;
+        write_solid_rgba8_4x4(tex1_va, 0x20u, 0x40u, 0xFFu, 0xFFu);
+
+        auto fp = make_frame(0.0f, 0.0f, 0.0f, 1.0f);
+        push_quad(fp.vertices, -0.5f, 1.0f, 1.0f, 1.0f, 1.0f, 1u);
+
+        auto dc = make_dc(0u, 6u);
+        dc.tex_bound[1] = true;
+        dc.tex_keys[1] = cr::gx::TextureKey{tex1_va, 4u, 4u, 6u, 0u, 0u, 0u};
+        dc.tex_data_hash[1] = 0x22222222u;
+        dc.num_tev_stages = 1u;
+        // d=15(0), a=15(0), b=14(KC), c=8(TEXC), clamp=1 -> KC * TEXC
+        dc.tev_stages[0].color_env = 0x08F8EFu;
+        dc.tev_stages[0].alpha_env = cr::gx::kTevAlphaPassRas;
+        dc.tev_stages[0].tex_enable = true;
+        dc.tev_stages[0].tex_map = 1u;
+        dc.tev_stages[0].tex_coord = 1u;
+        dc.tev_stages[0].kcolor_sel = 13u; // konst_reg[1]
+        dc.konst_reg[1][0] = 1.0f;
+        dc.konst_reg[1][1] = 0.5f;
+        dc.konst_reg[1][2] = 0.5f;
+        dc.konst_reg[1][3] = 1.0f;
+        fp.draws.push_back(dc);
+
+        CHECK(gpu->render_frame(fp, gx, &rgba));
+        CHECK(px_near(32u, 32u, 32, 32, 128, 255));
+    }
+
+    gpu->shutdown();
+}
+
 } // namespace
 
 int main() {
@@ -693,6 +999,8 @@ int main() {
     test_audio_adpcm_and_loop();
     test_nand_safe_write_and_traversal();
     test_gx_disp_rect_swap_and_invalidation();
+    test_wii_loader_case_insensitive();
+    test_gpu_backend_render_and_tev();
 
     if (g_failures == 0) {
         std::printf("All PPC runtime & lifter tests PASSED!\n");

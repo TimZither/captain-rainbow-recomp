@@ -65,7 +65,77 @@ bool is_safe_fst_name(const std::string& name) noexcept {
     return true;
 }
 
-void parse_fst(const std::vector<uint8_t>& fst, const std::filesystem::path& files_root, WiiBootImage& out) {
+std::string to_lower_ascii(std::string s) {
+    for (char& c : s) {
+        c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    }
+    return s;
+}
+
+class HostPathResolver {
+public:
+    std::filesystem::path resolve_child(const std::filesystem::path& dir, const std::string& name) {
+        std::error_code ec;
+        std::filesystem::path exact = dir / name;
+        if (std::filesystem::exists(exact, ec)) {
+            return exact;
+        }
+        const auto& entries = get_dir_entries(dir);
+        const auto it = entries.find(to_lower_ascii(name));
+        if (it != entries.end()) {
+            return dir / it->second;
+        }
+        return exact;
+    }
+
+    std::filesystem::path resolve_rel(const std::filesystem::path& root, const std::string& rel_posix) {
+        std::error_code ec;
+        std::filesystem::path exact = root / rel_posix;
+        if (std::filesystem::exists(exact, ec)) {
+            return exact;
+        }
+        std::filesystem::path cur = root;
+        size_t pos = 0;
+        while (pos < rel_posix.size()) {
+            while (pos < rel_posix.size() && (rel_posix[pos] == '/' || rel_posix[pos] == '\\')) {
+                ++pos;
+            }
+            if (pos >= rel_posix.size()) {
+                break;
+            }
+            size_t next = pos;
+            while (next < rel_posix.size() && rel_posix[next] != '/' && rel_posix[next] != '\\') {
+                ++next;
+            }
+            const std::string comp = rel_posix.substr(pos, next - pos);
+            cur = resolve_child(cur, comp);
+            pos = next;
+        }
+        return cur;
+    }
+
+private:
+    const std::unordered_map<std::string, std::string>& get_dir_entries(const std::filesystem::path& dir) {
+        const std::string key = dir.string();
+        if (const auto it = cache_.find(key); it != cache_.end()) {
+            return it->second;
+        }
+        auto& map = cache_[key];
+        std::error_code ec;
+        for (const auto& entry : std::filesystem::directory_iterator(dir, ec)) {
+            const std::string fname = entry.path().filename().string();
+            map.try_emplace(to_lower_ascii(fname), fname);
+        }
+        return map;
+    }
+
+    std::unordered_map<std::string, std::unordered_map<std::string, std::string>> cache_;
+};
+
+void parse_fst(const std::vector<uint8_t>& fst,
+               const std::filesystem::path& files_root,
+               HostPathResolver& resolver,
+               WiiBootImage& out) {
     if (fst.size() < 12u) {
         return;
     }
@@ -116,7 +186,7 @@ void parse_fst(const std::vector<uint8_t>& fst, const std::filesystem::path& fil
         entry.is_dir = is_dir;
         entry.path = full_wii;
         if (!is_dir) {
-            const std::filesystem::path host_p = files_root / full_wii.substr(1);
+            const std::filesystem::path host_p = resolver.resolve_rel(files_root, full_wii.substr(1));
             entry.host_path = host_p.string();
             entry.fst_offset = file_offset_or_parent;
             std::error_code ec;
@@ -155,13 +225,15 @@ const FstEntry* WiiBootImage::get_entry(int32_t entry_num) const {
 
 bool load_wii_data_dir(const std::string& data_dir, Memory& mem, WiiBootImage& out, std::string& error_out) {
     namespace fs = std::filesystem;
+    HostPathResolver resolver;
     const fs::path root(data_dir);
-    const fs::path sys_dir = root / "sys";
-    const fs::path files_dir = root / "files";
+    const fs::path sys_dir = resolver.resolve_child(root, "sys");
+    const fs::path files_dir = resolver.resolve_child(root, "files");
 
     std::vector<uint8_t> dol;
-    if (!read_file_bytes(sys_dir / "main.dol", dol) || dol.size() < 0x100) {
-        error_out = "Failed to load " + (sys_dir / "main.dol").string();
+    const fs::path main_dol_path = resolver.resolve_child(sys_dir, "main.dol");
+    if (!read_file_bytes(main_dol_path, dol) || dol.size() < 0x100) {
+        error_out = "Failed to load " + main_dol_path.string();
         return false;
     }
 
@@ -209,7 +281,7 @@ bool load_wii_data_dir(const std::string& data_dir, Memory& mem, WiiBootImage& o
     // 2. Load boot.bin at 0x80000000 (first 0x440 bytes, preserving game ID / magic)
     std::vector<uint8_t> boot_bin;
     uint32_t game_code = 0x5237434Au; // Default 'R7CJ'
-    if (read_file_bytes(sys_dir / "boot.bin", boot_bin) && !boot_bin.empty()) {
+    if (read_file_bytes(resolver.resolve_child(sys_dir, "boot.bin"), boot_bin) && !boot_bin.empty()) {
         const size_t n = std::min<size_t>(boot_bin.size(), 0x440u);
         if (!mem.write_bytes(0x80000000u, boot_bin.data(), n)) {
             error_out = "Failed to write boot.bin into MEM1";
@@ -235,7 +307,7 @@ bool load_wii_data_dir(const std::string& data_dir, Memory& mem, WiiBootImage& o
 
     uint32_t bi2_addr = 0;
     std::vector<uint8_t> bi2_bin;
-    if (read_file_bytes(sys_dir / "bi2.bin", bi2_bin) && !bi2_bin.empty()) {
+    if (read_file_bytes(resolver.resolve_child(sys_dir, "bi2.bin"), bi2_bin) && !bi2_bin.empty()) {
         if (!reserve_top_mem1(bi2_bin.size(), bi2_addr) || !mem.write_bytes(bi2_addr, bi2_bin.data(), bi2_bin.size())) {
             error_out = "Failed to load bi2.bin into MEM1";
             return false;
@@ -243,14 +315,14 @@ bool load_wii_data_dir(const std::string& data_dir, Memory& mem, WiiBootImage& o
     }
 
     std::vector<uint8_t> fst_bin;
-    if (read_file_bytes(sys_dir / "fst.bin", fst_bin) && !fst_bin.empty()) {
+    if (read_file_bytes(resolver.resolve_child(sys_dir, "fst.bin"), fst_bin) && !fst_bin.empty()) {
         if (!reserve_top_mem1(fst_bin.size(), out.fst_addr) ||
             !mem.write_bytes(out.fst_addr, fst_bin.data(), fst_bin.size())) {
             error_out = "Failed to load fst.bin into MEM1";
             return false;
         }
         out.fst_size = static_cast<uint32_t>(fst_bin.size());
-        parse_fst(fst_bin, files_dir, out);
+        parse_fst(fst_bin, files_dir, resolver, out);
     }
 
     constexpr uint32_t kIsrStackSize = 0x4000u; // 16 KB each (grows downward)

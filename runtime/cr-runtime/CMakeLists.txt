@@ -1,9 +1,34 @@
 find_package(Threads REQUIRED)
 find_package(SDL3 QUIET)
 
-if(NOT SDL3_FOUND)
+set(CR_SDL3_TARGET "")
+if(SDL3_FOUND)
+    if(TARGET SDL3::SDL3)
+        set(CR_SDL3_TARGET SDL3::SDL3)
+    elseif(TARGET SDL3::SDL3-static)
+        set(CR_SDL3_TARGET SDL3::SDL3-static)
+    endif()
+endif()
+
+if(NOT CR_SDL3_TARGET AND UNIX AND NOT APPLE)
+    find_package(PkgConfig QUIET)
+    if(PkgConfig_FOUND)
+        pkg_check_modules(SDL3_PC QUIET IMPORTED_TARGET sdl3)
+        if(SDL3_PC_FOUND)
+            message(STATUS "[cr-runtime] Found system SDL3 via pkg-config (${SDL3_PC_VERSION})")
+            set(CR_SDL3_TARGET PkgConfig::SDL3_PC)
+        endif()
+    endif()
+endif()
+
+if(NOT CR_SDL3_TARGET)
     include(FetchContent)
-    message(STATUS "[cr-runtime] System SDL3 not found; fetching SDL3 via FetchContent...")
+    if(NOT FETCHCONTENT_SOURCE_DIR_SDL3 AND EXISTS "${CMAKE_SOURCE_DIR}/build/_deps/sdl3-src/CMakeLists.txt")
+        set(FETCHCONTENT_SOURCE_DIR_SDL3 "${CMAKE_SOURCE_DIR}/build/_deps/sdl3-src" CACHE PATH "Cached SDL3 source directory")
+        message(STATUS "[cr-runtime] Reusing cached SDL3 source at ${FETCHCONTENT_SOURCE_DIR_SDL3}")
+    else()
+        message(STATUS "[cr-runtime] System SDL3 not found; fetching SDL3 via FetchContent...")
+    endif()
     set(SDL_TEST_LIBRARY OFF CACHE BOOL "" FORCE)
     set(SDL_TESTS OFF CACHE BOOL "" FORCE)
     set(SDL_EXAMPLES OFF CACHE BOOL "" FORCE)
@@ -16,6 +41,22 @@ if(NOT SDL3_FOUND)
         GIT_SHALLOW TRUE
     )
     FetchContent_MakeAvailable(SDL3)
+
+    if(UNIX AND NOT APPLE AND NOT SDL_X11 AND NOT SDL_WAYLAND)
+        message(WARNING
+            "[cr-runtime] SDL3 was built without X11 or Wayland support (missing Linux dev headers). "
+            "Windowed mode will fail at runtime. Install libx11-dev, libxext-dev, libxrandr-dev, "
+            "libxfixes-dev, libxi-dev, libxcursor-dev, libxkbcommon-dev, and/or libwayland-dev, "
+            "or install system libsdl3-dev.")
+    endif()
+
+    if(TARGET SDL3::SDL3)
+        set(CR_SDL3_TARGET SDL3::SDL3)
+    elseif(TARGET SDL3::SDL3-static)
+        set(CR_SDL3_TARGET SDL3::SDL3-static)
+    else()
+        set(CR_SDL3_TARGET SDL3-static)
+    endif()
 endif()
 
 add_library(cr-runtime STATIC
@@ -37,9 +78,12 @@ target_include_directories(cr-runtime
         "${CMAKE_CURRENT_SOURCE_DIR}/include"
 )
 
-# Optional Vulkan SPIR-V shader compilation (enables hardware Vulkan GPU backend on Linux & Windows)
-find_program(CR_GLSLC_EXECUTABLE NAMES glslc)
-find_program(CR_GLSLANG_EXECUTABLE NAMES glslangValidator)
+# Vulkan SPIR-V shaders (enables hardware Vulkan GPU backend on Linux & Windows).
+# Compiles GLSL -> Vulkan 1.0 SPIR-V at build time when glslc or glslangValidator is available.
+find_program(CR_GLSLC_EXECUTABLE NAMES glslc
+    HINTS "${CMAKE_SOURCE_DIR}/build/_deps/shader-tools/root/usr/bin")
+find_program(CR_GLSLANG_EXECUTABLE NAMES glslangValidator
+    HINTS "${CMAKE_SOURCE_DIR}/build/_deps/shader-tools/root/usr/bin")
 if(CR_GLSLC_EXECUTABLE OR CR_GLSLANG_EXECUTABLE)
     set(CR_SHADER_OUT_DIR "${CMAKE_CURRENT_BINARY_DIR}/generated_shaders")
     file(MAKE_DIRECTORY "${CR_SHADER_OUT_DIR}")
@@ -50,11 +94,11 @@ if(CR_GLSLC_EXECUTABLE OR CR_GLSLANG_EXECUTABLE)
     set(CR_SPIRV_HPP "${CR_SHADER_OUT_DIR}/cr_gx_spirv_shaders.hpp")
 
     if(CR_GLSLC_EXECUTABLE)
-        set(CR_VERT_CMD "${CR_GLSLC_EXECUTABLE}" -O -fshader-stage=vertex "${CR_VERT_SRC}" -o "${CR_VERT_SPV}")
-        set(CR_FRAG_CMD "${CR_GLSLC_EXECUTABLE}" -O -fshader-stage=fragment "${CR_FRAG_SRC}" -o "${CR_FRAG_SPV}")
+        set(CR_VERT_CMD "${CR_GLSLC_EXECUTABLE}" --target-env=vulkan1.0 -O -fshader-stage=vertex "${CR_VERT_SRC}" -o "${CR_VERT_SPV}")
+        set(CR_FRAG_CMD "${CR_GLSLC_EXECUTABLE}" --target-env=vulkan1.0 -O -fshader-stage=fragment "${CR_FRAG_SRC}" -o "${CR_FRAG_SPV}")
     else()
-        set(CR_VERT_CMD "${CR_GLSLANG_EXECUTABLE}" -V -S vert "${CR_VERT_SRC}" -o "${CR_VERT_SPV}")
-        set(CR_FRAG_CMD "${CR_GLSLANG_EXECUTABLE}" -V -S frag "${CR_FRAG_SRC}" -o "${CR_FRAG_SPV}")
+        set(CR_VERT_CMD "${CR_GLSLANG_EXECUTABLE}" -V --target-env vulkan1.0 -S vert "${CR_VERT_SRC}" -o "${CR_VERT_SPV}")
+        set(CR_FRAG_CMD "${CR_GLSLANG_EXECUTABLE}" -V --target-env vulkan1.0 -S frag "${CR_FRAG_SRC}" -o "${CR_FRAG_SPV}")
     endif()
 
     add_custom_command(
@@ -74,14 +118,11 @@ if(CR_GLSLC_EXECUTABLE OR CR_GLSLANG_EXECUTABLE)
     add_dependencies(cr-runtime cr-gx-spirv-shaders)
     target_include_directories(cr-runtime PRIVATE "${CR_SHADER_OUT_DIR}")
     target_compile_definitions(cr-runtime PRIVATE CR_HAS_SPIRV_SHADERS=1)
-endif()
-
-if(TARGET SDL3::SDL3)
-    set(CR_SDL3_TARGET SDL3::SDL3)
-elseif(TARGET SDL3::SDL3-static)
-    set(CR_SDL3_TARGET SDL3::SDL3-static)
-else()
-    set(CR_SDL3_TARGET SDL3-static)
+elseif(UNIX AND NOT APPLE)
+    message(WARNING
+        "[cr-runtime] Neither glslc nor glslangValidator was found; Vulkan SPIR-V shaders are disabled "
+        "(cr-player will fall back to the software rasterizer). Install 'glslang-tools' or 'shaderc'/'glslc' "
+        "to enable hardware Vulkan GPU acceleration.")
 endif()
 
 target_link_libraries(cr-runtime

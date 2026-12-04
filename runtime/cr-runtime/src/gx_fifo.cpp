@@ -216,7 +216,9 @@ void GxFifoProcessor::reset() {
         }
     }
     std::fill(tmem_.begin(), tmem_.end(), 0u);
-    std::memset(tex_slots_, 0, sizeof(tex_slots_));
+    for (auto& slot : tex_slots_) {
+        slot = TexSlot{};
+    }
     current_frame_ = FramePacket{};
     current_frame_.vertices.reserve(131072);
     current_frame_.draws.reserve(2048);

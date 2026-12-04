@@ -1326,8 +1326,10 @@ bool Lifter::emit_project(const DolImage& dol,
            << "target_include_directories(cr-game-recompiled PUBLIC \"${CMAKE_CURRENT_SOURCE_DIR}\")\n"
            << "target_link_libraries(cr-game-recompiled PUBLIC cr-runtime)\n"
            << "target_compile_features(cr-game-recompiled PUBLIC cxx_std_20)\n"
-           << "if(CMAKE_CXX_COMPILER_ID MATCHES \"Clang|GNU\")\n"
+           << "if(CMAKE_CXX_COMPILER_ID MATCHES \"Clang\")\n"
            << "    target_compile_options(cr-game-recompiled PRIVATE -O2 -Wno-unused-label -Wno-unreachable-code)\n"
+           << "elseif(CMAKE_CXX_COMPILER_ID STREQUAL \"GNU\")\n"
+           << "    target_compile_options(cr-game-recompiled PRIVATE -O2 -Wno-unused-label)\n"
            << "elseif(MSVC)\n"
            << "    target_compile_options(cr-game-recompiled PRIVATE /O2 /bigobj /utf-8 /wd4102 /wd4702 /wd4146)\n"
            << "endif()\n";

@@ -854,6 +854,23 @@ void compute_aspect_blit_rect(Uint32 dst_w, Uint32 dst_h, float target_aspect,
     }
 }
 
+SDL_GPUTextureFormat choose_depth_format(SDL_GPUDevice* dev) noexcept {
+    constexpr SDL_GPUTextureFormat kCandidates[] = {
+        SDL_GPU_TEXTUREFORMAT_D32_FLOAT,
+        SDL_GPU_TEXTUREFORMAT_D24_UNORM,
+        SDL_GPU_TEXTUREFORMAT_D32_FLOAT_S8_UINT,
+        SDL_GPU_TEXTUREFORMAT_D24_UNORM_S8_UINT,
+        SDL_GPU_TEXTUREFORMAT_D16_UNORM,
+    };
+    for (SDL_GPUTextureFormat fmt : kCandidates) {
+        if (SDL_GPUTextureSupportsFormat(dev, fmt, SDL_GPU_TEXTURETYPE_2D,
+                                         SDL_GPU_TEXTUREUSAGE_DEPTH_STENCIL_TARGET)) {
+            return fmt;
+        }
+    }
+    return SDL_GPU_TEXTUREFORMAT_D32_FLOAT;
+}
+
 class SdlGpuBackend final : public GpuBackend {
 public:
     ~SdlGpuBackend() override { shutdown(); }
@@ -888,7 +905,15 @@ public:
         }
 
         if (!SDL_WasInit(SDL_INIT_VIDEO)) {
-            SDL_InitSubSystem(SDL_INIT_VIDEO);
+            if (!SDL_InitSubSystem(SDL_INIT_VIDEO) && !window_) {
+                // On headless Linux hosts without DISPLAY/WAYLAND_DISPLAY, fall back to SDL's offscreen
+                // video driver so offscreen Vulkan GPU rendering and benchmarking still work.
+                SDL_SetHint(SDL_HINT_VIDEO_DRIVER, "offscreen");
+                if (!SDL_InitSubSystem(SDL_INIT_VIDEO)) {
+                    SDL_SetHint(SDL_HINT_VIDEO_DRIVER, "dummy");
+                    SDL_InitSubSystem(SDL_INIT_VIDEO);
+                }
+            }
         }
         device_ = SDL_CreateGPUDevice(supported, false, nullptr);
         if (!device_) {
@@ -903,9 +928,12 @@ public:
                 return false;
             }
             window_claimed_ = true;
-            SDL_SetGPUSwapchainParameters(device_, window_,
-                                          SDL_GPU_SWAPCHAINCOMPOSITION_SDR,
-                                          SDL_GPU_PRESENTMODE_VSYNC);
+            if (SDL_WindowSupportsGPUSwapchainComposition(device_, window_, SDL_GPU_SWAPCHAINCOMPOSITION_SDR) &&
+                SDL_WindowSupportsGPUPresentMode(device_, window_, SDL_GPU_PRESENTMODE_VSYNC)) {
+                SDL_SetGPUSwapchainParameters(device_, window_,
+                                              SDL_GPU_SWAPCHAINCOMPOSITION_SDR,
+                                              SDL_GPU_PRESENTMODE_VSYNC);
+            }
         }
 
         if (!create_shaders(error_out)) {
@@ -925,9 +953,10 @@ public:
         col_ci.sample_count = SDL_GPU_SAMPLECOUNT_1;
         color_rt_ = SDL_CreateGPUTexture(device_, &col_ci);
 
+        depth_format_ = choose_depth_format(device_);
         SDL_GPUTextureCreateInfo dep_ci{};
         dep_ci.type = SDL_GPU_TEXTURETYPE_2D;
-        dep_ci.format = SDL_GPU_TEXTUREFORMAT_D32_FLOAT;
+        dep_ci.format = depth_format_;
         dep_ci.usage = SDL_GPU_TEXTUREUSAGE_DEPTH_STENCIL_TARGET;
         dep_ci.width = efb_w_;
         dep_ci.height = efb_h_;
@@ -1351,8 +1380,8 @@ private:
                 vp.y = dc.vp_y * sc;
                 vp.w = dc.vp_w * sc;
                 vp.h = dc.vp_h * sc;
-                vp.min_depth = dc.vp_min_z;
-                vp.max_depth = dc.vp_max_z;
+                vp.min_depth = std::clamp(dc.vp_min_z, 0.0f, 1.0f);
+                vp.max_depth = std::clamp(dc.vp_max_z, 0.0f, 1.0f);
                 if (!has_vp || std::memcmp(&vp, &last_vp, sizeof(vp)) != 0) {
                     SDL_SetGPUViewport(rp, &vp);
                     last_vp = vp;
@@ -1743,7 +1772,7 @@ private:
 
         pci.target_info.color_target_descriptions = &ctd;
         pci.target_info.num_color_targets = 1;
-        pci.target_info.depth_stencil_format = SDL_GPU_TEXTUREFORMAT_D32_FLOAT;
+        pci.target_info.depth_stencil_format = depth_format_;
         pci.target_info.has_depth_stencil_target = true;
 
         SDL_GPUGraphicsPipeline* pipe = SDL_CreateGPUGraphicsPipeline(device_, &pci);
@@ -1764,6 +1793,7 @@ private:
     uint32_t efb_h_ = 528;
     uint32_t scale_ = 1;
     bool widescreen_ = false;
+    SDL_GPUTextureFormat depth_format_ = SDL_GPU_TEXTUREFORMAT_D32_FLOAT;
 
     SDL_GPUShader* vs_ = nullptr;
     SDL_GPUShader* fs_ = nullptr;

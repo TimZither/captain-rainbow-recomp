@@ -1,5 +1,6 @@
 #include <algorithm>
 #include <array>
+#include <cctype>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -149,6 +150,40 @@ bool read_boot_header(const fs::path& boot_bin, std::string& game_id, std::strin
     return true;
 }
 
+std::string to_lower_ascii(std::string s) {
+    for (char& c : s) {
+        c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    }
+    return s;
+}
+
+fs::path resolve_child_ci(const fs::path& dir, const std::string& name) {
+    std::error_code ec;
+    fs::path exact = dir / name;
+    if (fs::exists(exact, ec)) {
+        return exact;
+    }
+    const std::string want = to_lower_ascii(name);
+    for (const auto& entry : fs::directory_iterator(dir, ec)) {
+        if (to_lower_ascii(entry.path().filename().string()) == want) {
+            return entry.path();
+        }
+    }
+    return exact;
+}
+
+fs::path find_self_exe(const fs::path& argv0) {
+    std::error_code ec;
+#if defined(__linux__)
+    const fs::path proc_exe = fs::read_symlink("/proc/self/exe", ec);
+    if (!ec && !proc_exe.empty()) {
+        return proc_exe;
+    }
+    ec.clear();
+#endif
+    return fs::weakly_canonical(argv0, ec);
+}
+
 fs::path find_recomp_binary(const fs::path& argv0, const fs::path& explicit_path) {
     if (!explicit_path.empty() && fs::exists(explicit_path)) {
         return fs::canonical(explicit_path);
@@ -159,7 +194,7 @@ fs::path find_recomp_binary(const fs::path& argv0, const fs::path& explicit_path
     const std::string exe_name = "cr-recomp";
 #endif
     std::error_code ec;
-    const fs::path self_dir = fs::weakly_canonical(argv0, ec).parent_path();
+    const fs::path self_dir = find_self_exe(argv0).parent_path();
     const std::vector<fs::path> candidates = {
         self_dir / exe_name,
         self_dir.parent_path() / "cr-recomp" / exe_name,
@@ -173,19 +208,28 @@ fs::path find_recomp_binary(const fs::path& argv0, const fs::path& explicit_path
     return {};
 }
 
-fs::path find_cached_sdl3_src(const fs::path& argv0, const fs::path& explicit_path) {
+fs::path find_cached_sdl3_src(const fs::path& argv0, const fs::path& source_dir, const fs::path& explicit_path) {
     std::error_code ec;
     if (!explicit_path.empty() && fs::exists(explicit_path / "CMakeLists.txt", ec)) {
         return fs::canonical(explicit_path, ec);
+    }
+    if (const char* env_sdl = std::getenv("FETCHCONTENT_SOURCE_DIR_SDL3"); env_sdl && env_sdl[0] != '\0') {
+        const fs::path env_path(env_sdl);
+        if (fs::exists(env_path / "CMakeLists.txt", ec)) {
+            return fs::canonical(env_path, ec);
+        }
     }
     std::vector<fs::path> candidates;
 #ifdef CR_DEFAULT_BUILD_DIR
     candidates.push_back(fs::path(CR_DEFAULT_BUILD_DIR) / "_deps" / "sdl3-src");
 #endif
-    const fs::path self_dir = fs::weakly_canonical(argv0, ec).parent_path();
+    const fs::path self_dir = find_self_exe(argv0).parent_path();
     if (!self_dir.empty()) {
         candidates.push_back(self_dir.parent_path().parent_path() / "_deps" / "sdl3-src");
         candidates.push_back(self_dir.parent_path().parent_path().parent_path() / "_deps" / "sdl3-src");
+    }
+    if (!source_dir.empty()) {
+        candidates.push_back(source_dir / "build" / "_deps" / "sdl3-src");
     }
     for (const auto& c : candidates) {
         if (fs::exists(c / "CMakeLists.txt", ec)) {
@@ -295,9 +339,17 @@ int main(int argc, char** argv) {
         return 1;
     }
 
-    // Convenience: if user pointed at parent folder containing DATA/, accept it automatically
-    if (!fs::exists(data_dir / "sys" / "main.dol") && fs::exists(data_dir / "DATA" / "sys" / "main.dol")) {
-        data_dir /= "DATA";
+    // Convenience: if user pointed at parent folder containing DATA/ (case-insensitive on Linux), accept it
+    auto has_main_dol = [](const fs::path& base) {
+        std::error_code e;
+        const fs::path sdir = resolve_child_ci(base, "sys");
+        return fs::exists(resolve_child_ci(sdir, "main.dol"), e);
+    };
+    if (!has_main_dol(data_dir)) {
+        const fs::path nested_data = resolve_child_ci(data_dir, "DATA");
+        if (has_main_dol(nested_data)) {
+            data_dir = nested_data;
+        }
     }
 
     std::error_code ec;
@@ -307,12 +359,13 @@ int main(int argc, char** argv) {
         return 1;
     }
 
-    // 1. Validate required decrypted Wii disc files (key-free)
-    const fs::path boot_bin = data_dir / "sys" / "boot.bin";
-    const fs::path bi2_bin = data_dir / "sys" / "bi2.bin";
-    const fs::path fst_bin = data_dir / "sys" / "fst.bin";
-    const fs::path main_dol = data_dir / "sys" / "main.dol";
-    const fs::path files_dir = data_dir / "files";
+    // 1. Validate required decrypted Wii disc files (key-free, case-insensitive for Linux FS)
+    const fs::path sys_dir = resolve_child_ci(data_dir, "sys");
+    const fs::path boot_bin = resolve_child_ci(sys_dir, "boot.bin");
+    const fs::path bi2_bin = resolve_child_ci(sys_dir, "bi2.bin");
+    const fs::path fst_bin = resolve_child_ci(sys_dir, "fst.bin");
+    const fs::path main_dol = resolve_child_ci(sys_dir, "main.dol");
+    const fs::path files_dir = resolve_child_ci(data_dir, "files");
 
     for (const auto& req : {boot_bin, bi2_bin, fst_bin, main_dol, files_dir}) {
         if (!fs::exists(req)) {
@@ -388,7 +441,7 @@ int main(int argc, char** argv) {
         "-DCMAKE_BUILD_TYPE=" + build_type,
     };
 
-    const fs::path cached_sdl3 = find_cached_sdl3_src(argv[0], sdl3_src_dir);
+    const fs::path cached_sdl3 = find_cached_sdl3_src(argv[0], source_dir, sdl3_src_dir);
     if (!cached_sdl3.empty()) {
         std::printf("[cr-builder] Reusing cached SDL3 source: %s\n", cached_sdl3.string().c_str());
         cfg_cmd.push_back("-DFETCHCONTENT_SOURCE_DIR_SDL3=" + cached_sdl3.generic_string());
@@ -460,6 +513,13 @@ int main(int argc, char** argv) {
         std::cerr << "[cr-builder] Error: Failed to copy cr-player: " << ec.message() << "\n";
         return 1;
     }
+#ifndef _WIN32
+    fs::permissions(dst_player,
+                    fs::perms::owner_read | fs::perms::owner_write | fs::perms::owner_exec |
+                        fs::perms::group_read | fs::perms::group_exec |
+                        fs::perms::others_read | fs::perms::others_exec,
+                    fs::perm_options::replace, ec);
+#endif
 
 #ifdef _WIN32
     // Copy SDL3.dll alongside cr-player.exe if dynamically linked

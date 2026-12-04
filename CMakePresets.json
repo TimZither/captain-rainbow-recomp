@@ -44,9 +44,22 @@
     },
     {
       "name": "linux",
+      "displayName": "Linux Native (Default Generator, Release)",
+      "binaryDir": "${sourceDir}/build/linux",
+      "condition": {
+        "type": "equals",
+        "lhs": "${hostSystemName}",
+        "rhs": "Linux"
+      },
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release"
+      }
+    },
+    {
+      "name": "linux-ninja",
       "displayName": "Linux Native (Ninja, Release)",
       "generator": "Ninja",
-      "binaryDir": "${sourceDir}/build/linux",
+      "binaryDir": "${sourceDir}/build/linux-ninja",
       "condition": {
         "type": "equals",
         "lhs": "${hostSystemName}",
@@ -96,7 +109,8 @@
     { "name": "debug",   "configurePreset": "debug" },
     { "name": "release", "configurePreset": "release" },
     { "name": "macos",   "configurePreset": "macos" },
-    { "name": "linux",   "configurePreset": "linux" },
+    { "name": "linux",       "configurePreset": "linux" },
+    { "name": "linux-ninja", "configurePreset": "linux-ninja" },
     { "name": "windows-msvc",  "configurePreset": "windows-msvc" },
     { "name": "windows-clang", "configurePreset": "windows-clang" }
   ],
@@ -104,6 +118,16 @@
     {
       "name": "default",
       "configurePreset": "default",
+      "output": { "outputOnFailure": true }
+    },
+    {
+      "name": "linux",
+      "configurePreset": "linux",
+      "output": { "outputOnFailure": true }
+    },
+    {
+      "name": "linux-ninja",
+      "configurePreset": "linux-ninja",
       "output": { "outputOnFailure": true }
     },
     {

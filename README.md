@@ -48,7 +48,7 @@ Using Dolphin Emulator (GUI or `DolphinTool` CLI):
 ### 2. Build Tools
 - **CMake 3.24+**, **Ninja** (recommended), and a **C++20 compiler**:
   - **macOS:** `xcode-select --install && brew install cmake ninja sdl3`
-  - **Linux (Ubuntu/Debian):** `sudo apt install build-essential cmake ninja-build git glslang-tools libsdl3-dev` *(installing `glslang-tools` enables hardware Vulkan SPIR-V shaders; if `libsdl3-dev` is unavailable on your distro, CMake automatically fetches SDL3 via `FetchContent`)*
+  - **Linux (Ubuntu/Debian):** `sudo apt install build-essential cmake git glslang-tools libsdl3-dev` *(add `ninja-build` for the `linux-ninja` / `default` presets; installing `glslang-tools` enables hardware Vulkan SPIR-V shaders. If `libsdl3-dev` is unavailable on your distro, CMake automatically fetches SDL3 via `FetchContent` — in that case install SDL3's Linux dev headers: `libx11-dev libxext-dev libxrandr-dev libxfixes-dev libxi-dev libxcursor-dev libxkbcommon-dev libwayland-dev libasound2-dev libpulse-dev libdbus-1-dev libudev-dev libgl-dev libdrm-dev libgbm-dev`)*
   - **Windows (Option A — WinLibs Clang/MinGW, no admin required):**
     ```powershell
     winget install BrechtSanders.WinLibs.POSIX.UCRT.LLVM
@@ -62,10 +62,15 @@ Using Dolphin Emulator (GUI or `DolphinTool` CLI):
 
 ### Step 1: Build the Toolchain (`cr-recomp` & `cr-builder`)
 ```bash
-# macOS / Linux / Windows (Developer Prompt or MinGW shell)
+# macOS / Linux (Ninja) / Windows (Developer Prompt or MinGW shell)
 cmake --preset default
 cmake --build --preset default
 ctest --preset default
+
+# Linux (standard Make — no Ninja required; use `linux-ninja` if Ninja is installed)
+cmake --preset linux
+cmake --build --preset linux
+ctest --preset linux
 
 # Windows with WinLibs Clang/MinGW
 cmake --preset windows-clang
