@@ -38,6 +38,7 @@ add_subdirectory(tools/cr-builder)
 if(CR_BUILD_TESTS)
     enable_testing()
     add_subdirectory(tests/ppc_tests)
+    add_subdirectory(tests/gx_diff_tests)
 endif()
 
 if(CR_HAS_GENERATED)

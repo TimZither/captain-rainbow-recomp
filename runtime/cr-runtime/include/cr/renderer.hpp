@@ -24,6 +24,7 @@ struct RendererConfig {
     bool headless = false;
     bool force_render = false;      // Rasterize every frame even in headless mode (for --bench)
     uint32_t force_render_from = 0; // Start forced rendering at this frame index
+    bool readback_rgba = false;     // Populate color_buffer() even when headless/GPU (for validation tests)
     bool use_gpu = true;            // Use SDL3 GPU (Metal/D3D12/Vulkan) when available
     bool widescreen = false;        // 16:9 widescreen mode (default: 4:3)
     int window_width = 1280;
@@ -63,6 +64,9 @@ public:
     [[nodiscard]] uint32_t width() const noexcept { return fb_w_; }
     [[nodiscard]] uint32_t height() const noexcept { return fb_h_; }
     [[nodiscard]] double last_render_ms() const noexcept { return last_render_ms_; }
+    [[nodiscard]] bool using_gpu() const noexcept { return gpu_ != nullptr; }
+    [[nodiscard]] const char* backend_name() const noexcept;
+    [[nodiscard]] const std::vector<uint8_t>& color_buffer() const noexcept { return color_buf_; }
 
 private:
     void start_worker_pool(uint32_t num_threads);

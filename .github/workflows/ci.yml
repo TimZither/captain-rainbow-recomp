@@ -18,8 +18,14 @@ jobs:
         run: cmake --preset default
       - name: Build
         run: cmake --build --preset default --parallel
-      - name: Test
-        run: ctest --preset default
+      - name: Validate
+        run: python3 scripts/validate.py --build-dir build/default --skip-configure --skip-build --dump-diffs --report-dir build/default/validation-report
+      - name: Upload validation report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: validation-report-macos
+          path: build/default/validation-report
 
   linux:
     name: Linux (GCC + Vulkan SPIR-V)
@@ -29,13 +35,19 @@ jobs:
       - name: Install dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y ninja-build glslang-tools libx11-dev libxext-dev libxrandr-dev libxcursor-dev libxfixes-dev libxi-dev libxss-dev libasound2-dev libpulse-dev libdbus-1-dev libudev-dev libwayland-dev libxkbcommon-dev libdrm-dev libgbm-dev
+          sudo apt-get install -y ninja-build glslang-tools spirv-tools libx11-dev libxext-dev libxrandr-dev libxcursor-dev libxfixes-dev libxi-dev libxss-dev libasound2-dev libpulse-dev libdbus-1-dev libudev-dev libwayland-dev libxkbcommon-dev libdrm-dev libgbm-dev
       - name: Configure
         run: cmake --preset default
       - name: Build
         run: cmake --build --preset default --parallel
-      - name: Test
-        run: ctest --preset default
+      - name: Validate
+        run: python3 scripts/validate.py --build-dir build/default --skip-configure --skip-build --dump-diffs --report-dir build/default/validation-report
+      - name: Upload validation report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: validation-report-linux
+          path: build/default/validation-report
 
   windows-msvc:
     name: Windows (MSVC + D3D12)
@@ -50,5 +62,11 @@ jobs:
         run: cmake --preset windows-msvc
       - name: Build
         run: cmake --build --preset windows-msvc --parallel
-      - name: Test
-        run: ctest --preset windows-msvc
+      - name: Validate
+        run: python scripts/validate.py --build-dir build/windows-msvc --skip-configure --skip-build --dump-diffs --report-dir build/windows-msvc/validation-report
+      - name: Upload validation report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: validation-report-windows-msvc
+          path: build/windows-msvc/validation-report

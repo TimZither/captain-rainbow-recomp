@@ -141,10 +141,33 @@ cr-player --data <extracted/DATA> [options]
 
 ---
 
+## Autonomous Testing & Validation
+
+Run the zero-dependency autonomous validation orchestrator to verify the full toolchain, Vulkan SPIR-V shaders, strict compiler warnings (`-Wall -Wextra -Werror`), PowerPC/runtime unit tests, **GPU vs. Software differential rendering** (PSNR/MAE across 8 Wii GX scenes), and a **synthetic end-to-end recompilation + native execution** pipeline:
+
+```bash
+# Run all core validation stages (outputs report.md & report.json)
+python3 scripts/validate.py --dump-diffs
+
+# Reuse an existing build directory and require a hardware GPU backend
+python3 scripts/validate.py --build-dir build/linux --skip-configure --require-gpu --dump-diffs
+
+# Continuous autonomous watch mode (re-validates automatically on source edits)
+python3 scripts/validate.py --build-dir build/linux --skip-configure --watch
+
+# Optional: validate real-game headless boot, GPU/SW frame parity, and golden baselines
+python3 scripts/validate.py --build-dir build/linux --data /path/to/extracted/DATA \
+  --player ./out/captain-rainbow/dist/cr-player --game-frames 30,120 --baselines ./my-baselines
+```
+
+---
+
 ## Architecture Overview
 
 - `tools/cr-recomp/` — DOL loader, control-flow/vtable/jump-table analyzer, and PowerPC 750CL -> C++20 static lifter.
 - `tools/cr-builder/` — Cross-platform end-user importer, recompiler driver, CMake build orchestrator, and `dist/` packager.
 - `tools/cr-player/` — Native game entry point that loads `DATA/`, registers lifted functions, installs HLE hooks, and boots `OSInit` -> `__init_cpp` -> `main()`.
 - `runtime/cr-runtime/` — PowerPC context, Wii memory map, indirect dispatch table, cooperative `OSThread` scheduler, GX FIFO/TEV/texture/lighting/rasterizer engine, AX/AI software audio mixer, NAND save HLE, and RVL SDK hooks.
-- `tests/ppc_tests/` — Unit test suite verifying PowerPC ALU, branch, floating-point, and Paired-Single lifting semantics.
+- `tests/ppc_tests/` — Unit test suite verifying PowerPC ALU, branch, floating-point, Paired-Single, GX, audio, NAND, case-insensitive loader, and Vulkan GPU TEV semantics.
+- `tests/gx_diff_tests/` — Deterministic GPU vs. Software differential visual validation harness (PSNR/MAE metrics & amplified diff PPMs).
+- `scripts/validate.py` — Autonomous validation orchestrator CLI (toolchain, SPIR-V, strict warnings, unit tests, GPU-vs-SW visual diff, synthetic E2E recompilation, and optional real-game headless regression).

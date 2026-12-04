@@ -446,6 +446,76 @@ inline void compute_present_rect(float win_w, float win_h, float target_aspect,
     }
 }
 
+inline void resample_rgba_rect_bilinear(const std::vector<uint8_t>& src,
+                                        uint32_t fb_w, uint32_t fb_h,
+                                        uint32_t sx, uint32_t sy, uint32_t sw, uint32_t sh,
+                                        std::vector<uint8_t>& dst) {
+    dst.resize(static_cast<size_t>(fb_w) * static_cast<size_t>(fb_h) * 4u);
+    const float scale_x = static_cast<float>(sw) / static_cast<float>(fb_w);
+    const float scale_y = static_cast<float>(sh) / static_cast<float>(fb_h);
+    const int max_x = static_cast<int>(sx + sw) - 1;
+    const int max_y = static_cast<int>(sy + sh) - 1;
+    const int min_x = static_cast<int>(sx);
+    const int min_y = static_cast<int>(sy);
+
+    for (uint32_t y = 0; y < fb_h; ++y) {
+        const float fy = static_cast<float>(sy) + (static_cast<float>(y) + 0.5f) * scale_y - 0.5f;
+        const int iy0 = std::clamp(static_cast<int>(std::floor(fy)), min_y, max_y);
+        const int iy1 = std::min(iy0 + 1, max_y);
+        const float ty = std::clamp(fy - static_cast<float>(iy0), 0.0f, 1.0f);
+        const float ity = 1.0f - ty;
+        const uint8_t* row0 = src.data() + static_cast<size_t>(iy0) * fb_w * 4u;
+        const uint8_t* row1 = src.data() + static_cast<size_t>(iy1) * fb_w * 4u;
+        uint8_t* out_row = dst.data() + static_cast<size_t>(y) * fb_w * 4u;
+
+        for (uint32_t x = 0; x < fb_w; ++x) {
+            const float fx = static_cast<float>(sx) + (static_cast<float>(x) + 0.5f) * scale_x - 0.5f;
+            const int ix0 = std::clamp(static_cast<int>(std::floor(fx)), min_x, max_x);
+            const int ix1 = std::min(ix0 + 1, max_x);
+            const float tx = std::clamp(fx - static_cast<float>(ix0), 0.0f, 1.0f);
+            const float itx = 1.0f - tx;
+            const float w00 = itx * ity;
+            const float w10 = tx * ity;
+            const float w01 = itx * ty;
+            const float w11 = tx * ty;
+            const uint8_t* p00 = row0 + static_cast<size_t>(ix0) * 4u;
+            const uint8_t* p10 = row0 + static_cast<size_t>(ix1) * 4u;
+            const uint8_t* p01 = row1 + static_cast<size_t>(ix0) * 4u;
+            const uint8_t* p11 = row1 + static_cast<size_t>(ix1) * 4u;
+            uint8_t* o = out_row + static_cast<size_t>(x) * 4u;
+            for (int c = 0; c < 4; ++c) {
+                const float v = p00[c] * w00 + p10[c] * w10 + p01[c] * w01 + p11[c] * w11;
+                o[c] = static_cast<uint8_t>(std::clamp(v + 0.5f, 0.0f, 255.0f));
+            }
+        }
+    }
+}
+
+inline bool write_rgba_ppm(const std::string& path,
+                           const std::vector<uint8_t>& rgba,
+                           uint32_t fb_w, uint32_t fb_h) {
+    const size_t expected = static_cast<size_t>(fb_w) * static_cast<size_t>(fb_h) * 4u;
+    if (fb_w == 0u || fb_h == 0u || rgba.size() < expected) {
+        return false;
+    }
+    std::ofstream ofs(path, std::ios::binary);
+    if (!ofs) {
+        return false;
+    }
+    ofs << "P6\n" << fb_w << " " << fb_h << "\n255\n";
+    std::vector<uint8_t> row(static_cast<size_t>(fb_w) * 3u);
+    for (uint32_t y = 0; y < fb_h; ++y) {
+        const uint8_t* src = rgba.data() + static_cast<size_t>(y) * fb_w * 4u;
+        for (uint32_t x = 0; x < fb_w; ++x) {
+            row[x * 3u + 0u] = src[x * 4u + 0u];
+            row[x * 3u + 1u] = src[x * 4u + 1u];
+            row[x * 3u + 2u] = src[x * 4u + 2u];
+        }
+        ofs.write(reinterpret_cast<const char*>(row.data()), static_cast<std::streamsize>(row.size()));
+    }
+    return static_cast<bool>(ofs);
+}
+
 inline gx::DrawVertex lerp_vertex(const gx::DrawVertex& a, const gx::DrawVertex& b, float t) noexcept {
     gx::DrawVertex o;
     o.x = a.x + (b.x - a.x) * t;
@@ -1034,7 +1104,8 @@ bool GxRenderer::render_and_present(const gx::FramePacket& frame, const gx::GxFi
 
     const bool want_dump = (cfg_.dump_frame > 0u && frame.frame_index == cfg_.dump_frame && !cfg_.dump_path.empty());
     const bool want_bench = cfg_.force_render && (frame.frame_index >= cfg_.force_render_from);
-    if (cfg_.headless && !want_dump && !want_bench) {
+    const bool want_readback = want_dump || cfg_.readback_rgba;
+    if (cfg_.headless && !want_readback && !want_bench) {
         last_render_ms_ = 0.0;
         return true;
     }
@@ -1045,7 +1116,7 @@ bool GxRenderer::render_and_present(const gx::FramePacket& frame, const gx::GxFi
         if (!cfg_.headless && window_ && !poll_sdl_events()) {
             return false;
         }
-        const bool ok = gpu_->render_frame(frame, gx, want_dump ? &color_buf_ : nullptr);
+        const bool ok = gpu_->render_frame(frame, gx, want_readback ? &color_buf_ : nullptr);
         if (ok && want_dump && save_ppm(cfg_.dump_path)) {
             std::printf("[GxRenderer] Saved GPU frame %u screenshot to %s (%zu batched draws, %zu tris, %ux%u)\n",
                         frame.frame_index, cfg_.dump_path.c_str(), frame.draws.size(),
@@ -1095,7 +1166,28 @@ bool GxRenderer::render_and_present(const gx::FramePacket& frame, const gx::GxFi
         run_software_pass(draw_cursor, frame.draws.size());
     }
 
-    if (want_dump && save_ppm(cfg_.dump_path)) {
+    const uint32_t disp_x = std::min<uint32_t>(frame.disp_src_x * cfg_.render_scale, fb_w_ - 1u);
+    const uint32_t disp_y = std::min<uint32_t>(frame.disp_src_y * cfg_.render_scale, fb_h_ - 1u);
+    const uint32_t disp_w = std::min<uint32_t>(std::max<uint32_t>(1u, frame.disp_src_w * cfg_.render_scale), fb_w_ - disp_x);
+    const uint32_t disp_h = std::min<uint32_t>(std::max<uint32_t>(1u, frame.disp_src_h * cfg_.render_scale), fb_h_ - disp_y);
+    const bool needs_disp_scale = (disp_x != 0u || disp_y != 0u || disp_w != fb_w_ || disp_h != fb_h_);
+
+    if (want_readback && needs_disp_scale) {
+        std::vector<uint8_t> scaled;
+        resample_rgba_rect_bilinear(color_buf_, fb_w_, fb_h_, disp_x, disp_y, disp_w, disp_h, scaled);
+        if (cfg_.headless) {
+            color_buf_.swap(scaled);
+            if (want_dump && save_ppm(cfg_.dump_path)) {
+                std::printf("[GxRenderer] Saved frame %u screenshot to %s (%zu batched draws, %zu tris, %ux%u)\n",
+                            frame.frame_index, cfg_.dump_path.c_str(), frame.draws.size(),
+                            frame.vertices.size() / 3u, fb_w_, fb_h_);
+            }
+        } else if (want_dump && write_rgba_ppm(cfg_.dump_path, scaled, fb_w_, fb_h_)) {
+            std::printf("[GxRenderer] Saved frame %u screenshot to %s (%zu batched draws, %zu tris, %ux%u)\n",
+                        frame.frame_index, cfg_.dump_path.c_str(), frame.draws.size(),
+                        frame.vertices.size() / 3u, fb_w_, fb_h_);
+        }
+    } else if (want_dump && save_ppm(cfg_.dump_path)) {
         std::printf("[GxRenderer] Saved frame %u screenshot to %s (%zu batched draws, %zu tris, %ux%u)\n",
                     frame.frame_index, cfg_.dump_path.c_str(), frame.draws.size(),
                     frame.vertices.size() / 3u, fb_w_, fb_h_);
@@ -1111,11 +1203,12 @@ bool GxRenderer::render_and_present(const gx::FramePacket& frame, const gx::GxFi
         int out_w = static_cast<int>(fb_w_);
         int out_h = static_cast<int>(fb_h_);
         SDL_GetCurrentRenderOutputSize(sdl_renderer_, &out_w, &out_h);
-        SDL_FRect src_rect{};
-        src_rect.x = static_cast<float>(std::min<uint32_t>(frame.disp_src_x * cfg_.render_scale, fb_w_ - 1u));
-        src_rect.y = static_cast<float>(std::min<uint32_t>(frame.disp_src_y * cfg_.render_scale, fb_h_ - 1u));
-        src_rect.w = static_cast<float>(std::min<uint32_t>(std::max<uint32_t>(1u, frame.disp_src_w * cfg_.render_scale), fb_w_ - static_cast<uint32_t>(src_rect.x)));
-        src_rect.h = static_cast<float>(std::min<uint32_t>(std::max<uint32_t>(1u, frame.disp_src_h * cfg_.render_scale), fb_h_ - static_cast<uint32_t>(src_rect.y)));
+        SDL_FRect src_rect{
+            static_cast<float>(disp_x),
+            static_cast<float>(disp_y),
+            static_cast<float>(disp_w),
+            static_cast<float>(disp_h),
+        };
         SDL_FRect dst_rect{};
         const float target_aspect = cfg_.widescreen ? (16.0f / 9.0f) : (4.0f / 3.0f);
         compute_present_rect(static_cast<float>(out_w), static_cast<float>(out_h), target_aspect,
@@ -1229,27 +1322,12 @@ void GxRenderer::update_input_from_sdl() {
     input_ = st;
 }
 
+const char* GxRenderer::backend_name() const noexcept {
+    return gpu_ ? gpu_->backend_name() : "software";
+}
+
 bool GxRenderer::save_ppm(const std::string& path) const {
-    const size_t expected = static_cast<size_t>(fb_w_) * static_cast<size_t>(fb_h_) * 4u;
-    if (fb_w_ == 0u || fb_h_ == 0u || color_buf_.size() < expected) {
-        return false;
-    }
-    std::ofstream ofs(path, std::ios::binary);
-    if (!ofs) {
-        return false;
-    }
-    ofs << "P6\n" << fb_w_ << " " << fb_h_ << "\n255\n";
-    std::vector<uint8_t> row(static_cast<size_t>(fb_w_) * 3u);
-    for (uint32_t y = 0; y < fb_h_; ++y) {
-        const uint8_t* src = color_buf_.data() + static_cast<size_t>(y) * fb_w_ * 4u;
-        for (uint32_t x = 0; x < fb_w_; ++x) {
-            row[x * 3u + 0u] = src[x * 4u + 0u];
-            row[x * 3u + 1u] = src[x * 4u + 1u];
-            row[x * 3u + 2u] = src[x * 4u + 2u];
-        }
-        ofs.write(reinterpret_cast<const char*>(row.data()), static_cast<std::streamsize>(row.size()));
-    }
-    return static_cast<bool>(ofs);
+    return write_rgba_ppm(path, color_buf_, fb_w_, fb_h_);
 }
 
 } // namespace cr
