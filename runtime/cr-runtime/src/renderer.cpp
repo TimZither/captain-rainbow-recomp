@@ -40,12 +40,6 @@ inline float wrap_coord_fast(float c, uint8_t mode) noexcept {
     }
 }
 
-inline int wrap_texel_next(int idx, int dim, uint8_t mode) noexcept {
-    if (dim <= 1) return 0;
-    if (idx + 1 < dim) return idx + 1;
-    return ((mode & 3u) == 1u) ? 0 : (dim - 1);
-}
-
 inline void sample_tex_fast(const gx::DecodedTexture& tex, float u, float v,
                             uint8_t wrap_s, uint8_t wrap_t, float out[4]) noexcept {
     const int tw = static_cast<int>(tex.width);
@@ -64,8 +58,8 @@ inline void sample_tex_fast(const gx::DecodedTexture& tex, float u, float v,
     const int fy_i = static_cast<int>(std::floor(fy));
     const int x0 = ((wrap_s & 3u) == 1u) ? ((fx_i % tw + tw) % tw) : std::clamp(fx_i, 0, tw - 1);
     const int y0 = ((wrap_t & 3u) == 1u) ? ((fy_i % th + th) % th) : std::clamp(fy_i, 0, th - 1);
-    const int x1 = wrap_texel_next(x0, tw, wrap_s);
-    const int y1 = wrap_texel_next(y0, th, wrap_t);
+    const int x1 = ((wrap_s & 3u) == 1u) ? ((x0 + 1) % tw) : std::clamp(fx_i + 1, 0, tw - 1);
+    const int y1 = ((wrap_t & 3u) == 1u) ? ((y0 + 1) % th) : std::clamp(fy_i + 1, 0, th - 1);
     const float tx = std::clamp(fx - static_cast<float>(fx_i), 0.0f, 1.0f);
     const float ty = std::clamp(fy - static_cast<float>(fy_i), 0.0f, 1.0f);
     const float w00 = (1.0f - tx) * (1.0f - ty) * (1.0f / 255.0f);
@@ -373,13 +367,13 @@ inline void blend_pixel(const gx::DrawCall& dc, bool fast_src_alpha_blend,
         if (fast_src_alpha_blend) {
             const float sa = src[3];
             const float ia = 1.0f - sa;
-            dst_px[0] = static_cast<uint8_t>(std::clamp(src[0] * sa + (dst_px[0] * (1.0f / 255.0f)) * ia, 0.0f, 1.0f) * 255.0f);
-            dst_px[1] = static_cast<uint8_t>(std::clamp(src[1] * sa + (dst_px[1] * (1.0f / 255.0f)) * ia, 0.0f, 1.0f) * 255.0f);
-            dst_px[2] = static_cast<uint8_t>(std::clamp(src[2] * sa + (dst_px[2] * (1.0f / 255.0f)) * ia, 0.0f, 1.0f) * 255.0f);
+            dst_px[0] = static_cast<uint8_t>(std::clamp(src[0] * sa + (dst_px[0] * (1.0f / 255.0f)) * ia, 0.0f, 1.0f) * 255.0f + 0.5f);
+            dst_px[1] = static_cast<uint8_t>(std::clamp(src[1] * sa + (dst_px[1] * (1.0f / 255.0f)) * ia, 0.0f, 1.0f) * 255.0f + 0.5f);
+            dst_px[2] = static_cast<uint8_t>(std::clamp(src[2] * sa + (dst_px[2] * (1.0f / 255.0f)) * ia, 0.0f, 1.0f) * 255.0f + 0.5f);
         } else if (dc.blend_subtract) {
             for (int c = 0; c < 3; ++c) {
                 const float res = dst_px[c] * (1.0f / 255.0f) - src[c];
-                dst_px[c] = static_cast<uint8_t>(std::clamp(res, 0.0f, 1.0f) * 255.0f);
+                dst_px[c] = static_cast<uint8_t>(std::clamp(res, 0.0f, 1.0f) * 255.0f + 0.5f);
             }
         } else if (dc.blend_enable) {
             const float dst[4] = {dst_px[0] * (1.0f / 255.0f), dst_px[1] * (1.0f / 255.0f),
@@ -388,16 +382,16 @@ inline void blend_pixel(const gx::DrawCall& dc, bool fast_src_alpha_blend,
             blend_factor_rgb(dc.src_factor, true, src, dst, sf);
             blend_factor_rgb(dc.dst_factor, false, src, dst, df);
             for (int c = 0; c < 3; ++c) {
-                dst_px[c] = static_cast<uint8_t>(std::clamp(src[c] * sf[c] + dst[c] * df[c], 0.0f, 1.0f) * 255.0f);
+                dst_px[c] = static_cast<uint8_t>(std::clamp(src[c] * sf[c] + dst[c] * df[c], 0.0f, 1.0f) * 255.0f + 0.5f);
             }
         } else {
-            dst_px[0] = static_cast<uint8_t>(src[0] * 255.0f);
-            dst_px[1] = static_cast<uint8_t>(src[1] * 255.0f);
-            dst_px[2] = static_cast<uint8_t>(src[2] * 255.0f);
+            dst_px[0] = static_cast<uint8_t>(std::clamp(src[0], 0.0f, 1.0f) * 255.0f + 0.5f);
+            dst_px[1] = static_cast<uint8_t>(std::clamp(src[1], 0.0f, 1.0f) * 255.0f + 0.5f);
+            dst_px[2] = static_cast<uint8_t>(std::clamp(src[2], 0.0f, 1.0f) * 255.0f + 0.5f);
         }
     }
     if (dc.alpha_update) {
-        dst_px[3] = static_cast<uint8_t>(std::clamp(src[3], 0.0f, 1.0f) * 255.0f);
+        dst_px[3] = static_cast<uint8_t>(std::clamp(src[3], 0.0f, 1.0f) * 255.0f + 0.5f);
     }
 }
 
@@ -461,9 +455,10 @@ inline void resample_rgba_rect_bilinear(const std::vector<uint8_t>& src,
 
     for (uint32_t y = 0; y < dst_h; ++y) {
         const float fy = static_cast<float>(sy) + (static_cast<float>(y) + 0.5f) * scale_y - 0.5f;
-        const int iy0 = std::clamp(static_cast<int>(std::floor(fy)), min_y, max_y);
-        const int iy1 = std::min(iy0 + 1, max_y);
-        const float ty = std::clamp(fy - static_cast<float>(iy0), 0.0f, 1.0f);
+        const int fy_i = static_cast<int>(std::floor(fy));
+        const int iy0 = std::clamp(fy_i, min_y, max_y);
+        const int iy1 = std::clamp(fy_i + 1, min_y, max_y);
+        const float ty = std::clamp(fy - static_cast<float>(fy_i), 0.0f, 1.0f);
         const float ity = 1.0f - ty;
         const uint8_t* row0 = src.data() + static_cast<size_t>(iy0) * src_w * 4u;
         const uint8_t* row1 = src.data() + static_cast<size_t>(iy1) * src_w * 4u;
@@ -471,9 +466,10 @@ inline void resample_rgba_rect_bilinear(const std::vector<uint8_t>& src,
 
         for (uint32_t x = 0; x < dst_w; ++x) {
             const float fx = static_cast<float>(sx) + (static_cast<float>(x) + 0.5f) * scale_x - 0.5f;
-            const int ix0 = std::clamp(static_cast<int>(std::floor(fx)), min_x, max_x);
-            const int ix1 = std::min(ix0 + 1, max_x);
-            const float tx = std::clamp(fx - static_cast<float>(ix0), 0.0f, 1.0f);
+            const int fx_i = static_cast<int>(std::floor(fx));
+            const int ix0 = std::clamp(fx_i, min_x, max_x);
+            const int ix1 = std::clamp(fx_i + 1, min_x, max_x);
+            const float tx = std::clamp(fx - static_cast<float>(fx_i), 0.0f, 1.0f);
             const float itx = 1.0f - tx;
             const float w00 = itx * ity;
             const float w10 = tx * ity;
@@ -536,31 +532,46 @@ inline gx::DrawVertex lerp_vertex(const gx::DrawVertex& a, const gx::DrawVertex&
 
 inline int clip_tri_near(const gx::DrawVertex& v0, const gx::DrawVertex& v1, const gx::DrawVertex& v2,
                          gx::DrawVertex out[6]) noexcept {
-    constexpr float kNearW = 0.01f;
-    const gx::DrawVertex in[3] = {v0, v1, v2};
-    gx::DrawVertex poly[4];
-    int n = 0;
-    for (int i = 0; i < 3; ++i) {
-        const auto& a = in[i];
-        const auto& b = in[(i + 1) % 3];
-        const bool a_in = (a.w >= kNearW);
-        const bool b_in = (b.w >= kNearW);
-        if (a_in) {
-            poly[n++] = a;
+    // Match GPU clip-space near plane: gl_Position.z = w + z >= 0 (with w >= 1e-6 to avoid division by 0)
+    constexpr float kMinW = 1e-6f;
+    auto clip_poly = [](const gx::DrawVertex* in, int in_n, gx::DrawVertex* dst, auto dist_fn) -> int {
+        int n = 0;
+        for (int i = 0; i < in_n; ++i) {
+            const auto& a = in[i];
+            const auto& b = in[(i + 1) % in_n];
+            const float da = dist_fn(a);
+            const float db = dist_fn(b);
+            const bool a_in = (da >= 0.0f);
+            const bool b_in = (db >= 0.0f);
+            if (a_in) {
+                dst[n++] = a;
+            }
+            if (a_in != b_in) {
+                const float denom = da - db;
+                const float t = (std::fabs(denom) > 1e-9f) ? (da / denom) : 0.0f;
+                dst[n++] = lerp_vertex(a, b, std::clamp(t, 0.0f, 1.0f));
+            }
         }
-        if (a_in != b_in) {
-            const float denom = b.w - a.w;
-            const float t = (std::fabs(denom) > 1e-7f) ? ((kNearW - a.w) / denom) : 0.0f;
-            poly[n++] = lerp_vertex(a, b, std::clamp(t, 0.0f, 1.0f));
-        }
+        return n;
+    };
+
+    const gx::DrawVertex tri[3] = {v0, v1, v2};
+    gx::DrawVertex tmp[5];
+    const int n1 = clip_poly(tri, 3, tmp, [kMinW](const gx::DrawVertex& v) { return v.w - kMinW; });
+    if (n1 < 3) return 0;
+    gx::DrawVertex poly[6];
+    const int n2 = clip_poly(tmp, n1, poly, [](const gx::DrawVertex& v) { return v.w + v.z; });
+    if (n2 < 3) return 0;
+
+    int tris = 0;
+    const int max_tris = std::min(n2 - 2, 2);
+    for (int i = 0; i < max_tris; ++i) {
+        out[i * 3 + 0] = poly[0];
+        out[i * 3 + 1] = poly[i + 1];
+        out[i * 3 + 2] = poly[i + 2];
+        ++tris;
     }
-    if (n < 3) return 0;
-    out[0] = poly[0]; out[1] = poly[1]; out[2] = poly[2];
-    if (n == 4) {
-        out[3] = poly[0]; out[4] = poly[2]; out[5] = poly[3];
-        return 2;
-    }
-    return 1;
+    return tris;
 }
 
 inline TevFastPath classify_tev(const gx::DrawCall& dc, const gx::DecodedTexture* const texs[8]) noexcept {
@@ -768,10 +779,10 @@ void GxRenderer::shutdown() {
 }
 
 void GxRenderer::clear_software_targets(const float clear_col[4]) {
-    const uint8_t cr = static_cast<uint8_t>(std::clamp(clear_col[0], 0.0f, 1.0f) * 255.0f);
-    const uint8_t cg = static_cast<uint8_t>(std::clamp(clear_col[1], 0.0f, 1.0f) * 255.0f);
-    const uint8_t cb = static_cast<uint8_t>(std::clamp(clear_col[2], 0.0f, 1.0f) * 255.0f);
-    const uint8_t ca = static_cast<uint8_t>(std::clamp(clear_col[3], 0.0f, 1.0f) * 255.0f);
+    const uint8_t cr = static_cast<uint8_t>(std::clamp(clear_col[0], 0.0f, 1.0f) * 255.0f + 0.5f);
+    const uint8_t cg = static_cast<uint8_t>(std::clamp(clear_col[1], 0.0f, 1.0f) * 255.0f + 0.5f);
+    const uint8_t cb = static_cast<uint8_t>(std::clamp(clear_col[2], 0.0f, 1.0f) * 255.0f + 0.5f);
+    const uint8_t ca = static_cast<uint8_t>(std::clamp(clear_col[3], 0.0f, 1.0f) * 255.0f + 0.5f);
     const uint32_t clear_rgba = static_cast<uint32_t>(cr) |
                                 (static_cast<uint32_t>(cg) << 8u) |
                                 (static_cast<uint32_t>(cb) << 16u) |
@@ -825,15 +836,8 @@ void GxRenderer::capture_software_efb(const gx::EfbCopyOp& op) {
     const uint32_t sw = std::min<uint32_t>(std::max<uint32_t>(1u, op.src_w * cfg_.render_scale), efb_w_ - sx0);
     const uint32_t sh = std::min<uint32_t>(std::max<uint32_t>(1u, op.src_h * cfg_.render_scale), efb_h_ - sy0);
 
-    for (uint32_t y = 0; y < op.dst_h; ++y) {
-        const uint32_t sy = sy0 + (y * sh) / op.dst_h;
-        const uint8_t* src_row = sw_color_buf_.data() + static_cast<size_t>(sy) * efb_w_ * 4u;
-        uint8_t* dst_row = tex.rgba8.data() + static_cast<size_t>(y) * op.dst_w * 4u;
-        for (uint32_t x = 0; x < op.dst_w; ++x) {
-            const uint32_t sx = sx0 + (x * sw) / op.dst_w;
-            std::memcpy(dst_row + x * 4u, src_row + sx * 4u, 4u);
-        }
-    }
+    // Match hardware GPU SDL_GPU_FILTER_LINEAR blit downsampling
+    resample_rgba_rect_bilinear(sw_color_buf_, efb_w_, efb_h_, sx0, sy0, sw, sh, op.dst_w, op.dst_h, tex.rgba8);
 }
 
 void GxRenderer::render_software_band(int band_y0, int band_y1) {

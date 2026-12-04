@@ -222,6 +222,11 @@ void GxFifoProcessor::reset() {
     current_frame_ = FramePacket{};
     current_frame_.vertices.reserve(131072);
     current_frame_.draws.reserve(2048);
+    next_frame_clear_color_[0] = 0.0f;
+    next_frame_clear_color_[1] = 0.0f;
+    next_frame_clear_color_[2] = 0.0f;
+    next_frame_clear_color_[3] = 1.0f;
+    has_next_frame_clear_color_ = false;
     tex_cache_.clear();
     dynamic_tex_gen_.clear();
     frame_counter_ = 0;
@@ -515,7 +520,7 @@ void GxFifoProcessor::handle_bp_reg(uint8_t reg, uint32_t val) {
     else if (reg == 0x65u) {
         const uint32_t src_phys = (bp_regs_[0x64u] & 0xFFFFFFu) << 5u;
         const uint32_t tmem_off = (val & 0x3FFu) << 9u;
-        const uint32_t count_bytes = ((val >> 10u) & 0x3FFu) * 32u;
+        const uint32_t count_bytes = ((val >> 10u) & 0x7FFu) * 32u;
         const uint32_t dst_off = tmem_off & 0xFFFFFu;
         const uint32_t clamped = std::min<uint32_t>(count_bytes, static_cast<uint32_t>(tmem_.size()) - dst_off);
         if (clamped > 0u) {
@@ -565,12 +570,21 @@ void GxFifoProcessor::handle_bp_reg(uint8_t reg, uint32_t val) {
         // Extract clear color from BP 0x4F (AR) & 0x50 (GB)
         const uint32_t ar = bp_regs_[0x4Fu];
         const uint32_t gb = bp_regs_[0x50u];
-        current_frame_.clear_color[0] = static_cast<float>(ar & 0xFFu) / 255.0f;
-        current_frame_.clear_color[1] = static_cast<float>((gb >> 8u) & 0xFFu) / 255.0f;
-        current_frame_.clear_color[2] = static_cast<float>(gb & 0xFFu) / 255.0f;
-        current_frame_.clear_color[3] = static_cast<float>((ar >> 8u) & 0xFFu) / 255.0f;
+        const float copy_clear[4] = {
+            static_cast<float>(ar & 0xFFu) / 255.0f,
+            static_cast<float>((gb >> 8u) & 0xFFu) / 255.0f,
+            static_cast<float>(gb & 0xFFu) / 255.0f,
+            static_cast<float>((ar >> 8u) & 0xFFu) / 255.0f,
+        };
 
         if (copy_to_xfb) {
+            if (current_frame_.efb_copies.empty() && !has_next_frame_clear_color_) {
+                std::memcpy(current_frame_.clear_color, copy_clear, sizeof(copy_clear));
+            }
+            if (clear_after) {
+                std::memcpy(next_frame_clear_color_, copy_clear, sizeof(copy_clear));
+                has_next_frame_clear_color_ = true;
+            }
             const uint32_t src_tl = bp_regs_[0x49u];
             const uint32_t src_wh = bp_regs_[0x4Au];
             const uint32_t sx = src_tl & 0x3FFu;
@@ -583,8 +597,8 @@ void GxFifoProcessor::handle_bp_reg(uint8_t reg, uint32_t val) {
             current_frame_.disp_src_h = std::clamp<uint32_t>(sh, 1u, 528u - current_frame_.disp_src_y);
             ++efb_copy_count_;
             present_frame();
-        } else if (!current_frame_.draws.empty()) {
-            // GXCopyTex: record an offscreen EFB-to-texture copy pass so subsequent draws can sample it
+        } else {
+            // GXCopyTex: record an offscreen EFB-to-texture copy pass (even when draw_end == 0)
             const uint32_t src_tl = bp_regs_[0x49u];
             const uint32_t src_wh = bp_regs_[0x4Au];
             const uint32_t dst_phys = (bp_regs_[0x4Bu] & 0xFFFFFFu) << 5u;
@@ -610,13 +624,14 @@ void GxFifoProcessor::handle_bp_reg(uint8_t reg, uint32_t val) {
                 op.copy_fmt = copy_fmt;
                 op.is_depth_copy = is_depth_copy;
                 op.clear_after = clear_after;
-                std::memcpy(op.clear_color, current_frame_.clear_color, sizeof(op.clear_color));
+                std::memcpy(op.clear_color, copy_clear, sizeof(op.clear_color));
                 current_frame_.efb_copies.push_back(op);
                 draw_state_dirty_ = true;
             } else if (clear_after) {
                 current_frame_.draws.clear();
                 current_frame_.vertices.clear();
                 current_frame_.efb_copies.clear();
+                std::memcpy(current_frame_.clear_color, copy_clear, sizeof(copy_clear));
                 draw_state_dirty_ = true;
             }
         }
@@ -631,6 +646,9 @@ void GxFifoProcessor::present_frame() {
     current_frame_.draws.clear();
     current_frame_.vertices.clear();
     current_frame_.efb_copies.clear();
+    if (has_next_frame_clear_color_) {
+        std::memcpy(current_frame_.clear_color, next_frame_clear_color_, sizeof(next_frame_clear_color_));
+    }
     draw_state_dirty_ = true;
     if (tex_cache_.size() > 4096u) {
         tex_cache_.clear();
@@ -708,7 +726,7 @@ uint32_t GxFifoProcessor::hash_tlut_slice(uint8_t format, uint32_t tlut_off, uin
     if (format < 8u || format > 10u) {
         return 0u;
     }
-    const uint32_t bytes = (format == 8u) ? 32u : ((format == 9u) ? 512u : 8192u);
+    const uint32_t bytes = (format == 8u) ? 32u : ((format == 9u) ? 512u : 32768u);
     uint32_t h = 2166136261u ^ static_cast<uint32_t>(tlut_fmt);
     const uint32_t base = tlut_off & 0xFFFFFu;
     for (uint32_t i = 0; i < bytes; ++i) {
@@ -1272,10 +1290,16 @@ void GxFifoProcessor::build_and_push_draw_call(uint32_t first_vert, uint32_t add
     DrawCall dc;
     dc.first_vertex = first_vert;
     dc.vertex_count = added;
+    const uint32_t sc_tl = bp_regs_[0x20u];
+    const uint32_t sc_br = bp_regs_[0x21u];
+    const uint32_t sc_off_reg = bp_regs_[0x59u];
+    const int32_t off_x = (sc_off_reg != 0u) ? static_cast<int32_t>((sc_off_reg & 0x3FFu) << 1u) : 342;
+    const int32_t off_y = (sc_off_reg != 0u) ? static_cast<int32_t>(((sc_off_reg >> 10u) & 0x3FFu) << 1u) : 342;
+
     dc.vp_w = std::fabs(xf_vp_[0]) * 2.0f;
     dc.vp_h = std::fabs(xf_vp_[1]) * 2.0f;
-    dc.vp_x = xf_vp_[3] - std::fabs(xf_vp_[0]) - 342.0f;
-    dc.vp_y = xf_vp_[4] - std::fabs(xf_vp_[1]) - 342.0f;
+    dc.vp_x = xf_vp_[3] - std::fabs(xf_vp_[0]) - static_cast<float>(off_x);
+    dc.vp_y = xf_vp_[4] - std::fabs(xf_vp_[1]) - static_cast<float>(off_y);
     if (xf_vp_[2] != 0.0f || xf_vp_[5] != 0.0f) {
         float z0 = std::clamp((xf_vp_[5] - xf_vp_[2]) / 16777215.0f, 0.0f, 1.0f);
         float z1 = std::clamp(xf_vp_[5] / 16777215.0f, 0.0f, 1.0f);
@@ -1284,11 +1308,6 @@ void GxFifoProcessor::build_and_push_draw_call(uint32_t first_vert, uint32_t add
         dc.vp_max_z = z1;
     }
 
-    const uint32_t sc_tl = bp_regs_[0x20u];
-    const uint32_t sc_br = bp_regs_[0x21u];
-    const uint32_t sc_off_reg = bp_regs_[0x59u];
-    const int32_t off_x = (sc_off_reg != 0u) ? static_cast<int32_t>((sc_off_reg & 0x3FFu) << 1u) : 342;
-    const int32_t off_y = (sc_off_reg != 0u) ? static_cast<int32_t>(((sc_off_reg >> 10u) & 0x3FFu) << 1u) : 342;
     if (sc_br != 0u) {
         const int32_t sx0 = std::max<int32_t>(0, static_cast<int32_t>((sc_tl >> 12u) & 0x7FFu) - off_x);
         const int32_t sy0 = std::max<int32_t>(0, static_cast<int32_t>(sc_tl & 0x7FFu) - off_y);
@@ -1313,7 +1332,7 @@ void GxFifoProcessor::build_and_push_draw_call(uint32_t first_vert, uint32_t add
     dc.alpha_update = (cmode0 & (1u << 4u)) != 0u;
     dc.dst_factor = static_cast<uint8_t>((cmode0 >> 5u) & 7u);
     dc.src_factor = static_cast<uint8_t>((cmode0 >> 8u) & 7u);
-    dc.blend_subtract = (cmode0 & (1u << 11u)) != 0u;
+    dc.blend_subtract = dc.blend_enable && ((cmode0 & (1u << 11u)) != 0u);
 
     const uint32_t zmode = bp_regs_[0x40u];
     dc.depth_enable = (zmode & 1u) != 0u;

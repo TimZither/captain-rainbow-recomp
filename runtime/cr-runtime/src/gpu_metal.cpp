@@ -1028,10 +1028,12 @@ public:
             if (entry.tex) SDL_ReleaseGPUTexture(device_, entry.tex);
         }
         tex_cache_.clear();
-        for (auto& [va, entry] : efb_texs_) {
+        for (auto& [k, entry] : efb_pool_) {
             if (entry.tex) SDL_ReleaseGPUTexture(device_, entry.tex);
         }
+        efb_pool_.clear();
         efb_texs_.clear();
+        efb_op_texs_.clear();
         for (int ws = 0; ws < 3; ++ws) {
             for (int wt = 0; wt < 3; ++wt) {
                 if (samplers_[ws][wt]) {
@@ -1164,40 +1166,37 @@ private:
         return true;
     }
 
+    static uint64_t make_efb_pool_key(uint32_t dst_va, uint32_t w, uint32_t h) noexcept {
+        return (static_cast<uint64_t>(dst_va) << 32u) |
+               (static_cast<uint64_t>(w & 0xFFFFu) << 16u) |
+               static_cast<uint64_t>(h & 0xFFFFu);
+    }
+
     SDL_GPUTexture* ensure_efb_copy_tex(uint32_t dst_va, uint32_t w, uint32_t h) {
-        if (efb_texs_.size() > 64u && efb_texs_.find(dst_va) == efb_texs_.end()) {
-            SDL_WaitForGPUIdle(device_);
-            for (auto& [va, entry] : efb_texs_) {
-                if (entry.tex) SDL_ReleaseGPUTexture(device_, entry.tex);
-            }
-            efb_texs_.clear();
-        }
-        auto& entry = efb_texs_[dst_va];
-        if (entry.tex && entry.w == w && entry.h == h) {
-            return entry.tex;
-        }
+        const uint32_t cw = std::max<uint32_t>(1u, w);
+        const uint32_t ch = std::max<uint32_t>(1u, h);
+        const uint64_t key = make_efb_pool_key(dst_va, cw, ch);
+        auto& entry = efb_pool_[key];
         if (entry.tex) {
-            SDL_WaitForGPUIdle(device_);
-            SDL_ReleaseGPUTexture(device_, entry.tex);
-            entry.tex = nullptr;
+            return entry.tex;
         }
         SDL_GPUTextureCreateInfo tci{};
         tci.type = SDL_GPU_TEXTURETYPE_2D;
         tci.format = SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM;
         tci.usage = SDL_GPU_TEXTUREUSAGE_COLOR_TARGET | SDL_GPU_TEXTUREUSAGE_SAMPLER;
-        tci.width = std::max<uint32_t>(1u, w);
-        tci.height = std::max<uint32_t>(1u, h);
+        tci.width = cw;
+        tci.height = ch;
         tci.layer_count_or_depth = 1;
         tci.num_levels = 1;
         tci.sample_count = SDL_GPU_SAMPLECOUNT_1;
         entry.tex = SDL_CreateGPUTexture(device_, &tci);
-        entry.w = w;
-        entry.h = h;
+        entry.w = cw;
+        entry.h = ch;
         return entry.tex;
     }
 
     size_t prepare_frame_textures(const gx::FramePacket& frame, const gx::GxFifoProcessor& gx) {
-        // Evict GPU texture cache BEFORE populating this frame's bindings so the frame still renders cleanly
+        // Evict caches strictly BEFORE populating this frame's bindings so in-frame targets are never released mid-frame
         if (tex_cache_.size() > 4096u) {
             SDL_WaitForGPUIdle(device_);
             for (auto& [k, entry] : tex_cache_) {
@@ -1205,58 +1204,83 @@ private:
             }
             tex_cache_.clear();
         }
-
-        // Pre-allocate any offscreen EFB-to-texture targets requested by GXCopyTex this frame
-        for (const auto& op : frame.efb_copies) {
-            (void)ensure_efb_copy_tex(op.dst_va, op.dst_w, op.dst_h);
+        if (efb_pool_.size() > 64u) {
+            SDL_WaitForGPUIdle(device_);
+            for (auto& [k, entry] : efb_pool_) {
+                if (entry.tex) SDL_ReleaseGPUTexture(device_, entry.tex);
+            }
+            efb_pool_.clear();
+            efb_texs_.clear();
         }
 
         uploads_.clear();
         size_t total_tex_bytes = 0;
 
         draw_gpu_texs_.resize(frame.draws.size());
-        for (size_t di = 0; di < frame.draws.size(); ++di) {
-            const auto& dc = frame.draws[di];
-            draw_gpu_texs_[di].fill(dummy_tex_);
-            for (int t = 0; t < 8; ++t) {
-                if (!dc.tex_bound[t]) continue;
-                const auto& key = dc.tex_keys[t];
-                const uint32_t dhash = dc.tex_data_hash[t];
-                // Prefer live GPU EFB copy target when address and dimensions match
-                if (auto eit = efb_texs_.find(key.addr);
-                    eit != efb_texs_.end() && eit->second.tex &&
-                    eit->second.w == key.width && eit->second.h == key.height) {
-                    draw_gpu_texs_[di][t] = eit->second.tex;
-                    continue;
-                }
-                auto it = tex_cache_.find(key);
-                if (it != tex_cache_.end()) {
-                    draw_gpu_texs_[di][t] = it->second.tex;
-                    if (it->second.data_hash != dhash) {
-                        if (const auto* cpu_tex = gx.get_or_decode_texture(key, dhash)) {
-                            it->second.data_hash = dhash;
-                            uploads_.push_back({it->second.tex, cpu_tex});
+        efb_op_texs_.assign(frame.efb_copies.size(), nullptr);
+
+        auto bind_draw_range = [&](size_t begin_i, size_t end_i) {
+            for (size_t di = begin_i; di < end_i; ++di) {
+                const auto& dc = frame.draws[di];
+                draw_gpu_texs_[di].fill(dummy_tex_);
+                for (int t = 0; t < 8; ++t) {
+                    if (!dc.tex_bound[t]) continue;
+                    const auto& key = dc.tex_keys[t];
+                    const uint32_t dhash = dc.tex_data_hash[t];
+                    // Prefer live GPU EFB copy target ONLY if it has already been produced in pass order
+                    if (auto eit = efb_texs_.find(key.addr);
+                        eit != efb_texs_.end() && eit->second.tex &&
+                        eit->second.w == key.width && eit->second.h == key.height) {
+                        draw_gpu_texs_[di][t] = eit->second.tex;
+                        continue;
+                    }
+                    auto it = tex_cache_.find(key);
+                    if (it != tex_cache_.end()) {
+                        draw_gpu_texs_[di][t] = it->second.tex;
+                        if (it->second.data_hash != dhash) {
+                            if (const auto* cpu_tex = gx.get_or_decode_texture(key, dhash)) {
+                                it->second.data_hash = dhash;
+                                uploads_.push_back({it->second.tex, cpu_tex});
+                                total_tex_bytes += cpu_tex->rgba8.size();
+                            }
+                        }
+                    } else if (const auto* cpu_tex = gx.get_or_decode_texture(key, dhash)) {
+                        SDL_GPUTextureCreateInfo tci{};
+                        tci.type = SDL_GPU_TEXTURETYPE_2D;
+                        tci.format = SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM;
+                        tci.usage = SDL_GPU_TEXTUREUSAGE_SAMPLER;
+                        tci.width = cpu_tex->width;
+                        tci.height = cpu_tex->height;
+                        tci.layer_count_or_depth = 1;
+                        tci.num_levels = 1;
+                        tci.sample_count = SDL_GPU_SAMPLECOUNT_1;
+                        if (SDL_GPUTexture* gt = SDL_CreateGPUTexture(device_, &tci)) {
+                            tex_cache_.emplace(key, CachedGpuTex{gt, dhash});
+                            draw_gpu_texs_[di][t] = gt;
+                            uploads_.push_back({gt, cpu_tex});
                             total_tex_bytes += cpu_tex->rgba8.size();
                         }
                     }
-                } else if (const auto* cpu_tex = gx.get_or_decode_texture(key, dhash)) {
-                    SDL_GPUTextureCreateInfo tci{};
-                    tci.type = SDL_GPU_TEXTURETYPE_2D;
-                    tci.format = SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM;
-                    tci.usage = SDL_GPU_TEXTUREUSAGE_SAMPLER;
-                    tci.width = cpu_tex->width;
-                    tci.height = cpu_tex->height;
-                    tci.layer_count_or_depth = 1;
-                    tci.num_levels = 1;
-                    tci.sample_count = SDL_GPU_SAMPLECOUNT_1;
-                    if (SDL_GPUTexture* gt = SDL_CreateGPUTexture(device_, &tci)) {
-                        tex_cache_.emplace(key, CachedGpuTex{gt, dhash});
-                        draw_gpu_texs_[di][t] = gt;
-                        uploads_.push_back({gt, cpu_tex});
-                        total_tex_bytes += cpu_tex->rgba8.size();
-                    }
                 }
             }
+        };
+
+        // Interleave draw binding with EFB copy activation in exact pass order (mirrors software GxRenderer)
+        size_t draw_cursor = 0u;
+        for (size_t oi = 0; oi < frame.efb_copies.size(); ++oi) {
+            const auto& op = frame.efb_copies[oi];
+            const size_t seg_end = std::min<size_t>(op.draw_end, frame.draws.size());
+            bind_draw_range(draw_cursor, seg_end);
+            draw_cursor = seg_end;
+
+            SDL_GPUTexture* target = ensure_efb_copy_tex(op.dst_va, op.dst_w, op.dst_h);
+            efb_op_texs_[oi] = target;
+            if (target) {
+                efb_texs_[op.dst_va] = EfbTextureEntry{target, std::max<uint32_t>(1u, op.dst_w), std::max<uint32_t>(1u, op.dst_h)};
+            }
+        }
+        if (draw_cursor < frame.draws.size()) {
+            bind_draw_range(draw_cursor, frame.draws.size());
         }
         return total_tex_bytes;
     }
@@ -1454,16 +1478,18 @@ private:
             frame.clear_color[2], frame.clear_color[3],
         };
 
-        for (const auto& op : frame.efb_copies) {
+        for (size_t oi = 0; oi < frame.efb_copies.size(); ++oi) {
+            const auto& op = frame.efb_copies[oi];
             const size_t seg_end = std::min<size_t>(op.draw_end, frame.draws.size());
             record_draw_range(cmd, frame, draw_cursor, seg_end, vtx_bytes, need_clear, clear_col);
             draw_cursor = seg_end;
 
-            if (auto it = efb_texs_.find(op.dst_va); it != efb_texs_.end() && it->second.tex) {
+            SDL_GPUTexture* target_tex = (oi < efb_op_texs_.size()) ? efb_op_texs_[oi] : nullptr;
+            if (target_tex) {
                 if (op.is_depth_copy) {
                     // Do not pollute Z-buffer copy targets (e.g., Z16 DoF depth pass) with RGB color_rt_
                     SDL_GPUColorTargetInfo clr{};
-                    clr.texture = it->second.tex;
+                    clr.texture = target_tex;
                     clr.clear_color = {0.0f, 0.0f, 0.0f, 0.0f};
                     clr.load_op = SDL_GPU_LOADOP_CLEAR;
                     clr.store_op = SDL_GPU_STOREOP_STORE;
@@ -1481,9 +1507,9 @@ private:
                     blit.source.y = sy;
                     blit.source.w = sw;
                     blit.source.h = sh;
-                    blit.destination.texture = it->second.tex;
-                    blit.destination.w = it->second.w;
-                    blit.destination.h = it->second.h;
+                    blit.destination.texture = target_tex;
+                    blit.destination.w = std::max<Uint32>(1u, op.dst_w);
+                    blit.destination.h = std::max<Uint32>(1u, op.dst_h);
                     blit.load_op = SDL_GPU_LOADOP_DONT_CARE;
                     blit.filter = SDL_GPU_FILTER_LINEAR;
                     SDL_BlitGPUTexture(cmd, &blit);
@@ -1823,6 +1849,7 @@ private:
     };
     std::vector<PendingTex> uploads_;
     std::vector<std::array<SDL_GPUTexture*, 8>> draw_gpu_texs_;
+    std::vector<SDL_GPUTexture*> efb_op_texs_;
 
     struct CachedGpuTex {
         SDL_GPUTexture* tex = nullptr;
@@ -1830,6 +1857,7 @@ private:
     };
     std::unordered_map<uint64_t, SDL_GPUGraphicsPipeline*> pipelines_;
     std::unordered_map<gx::TextureKey, CachedGpuTex, gx::TextureKeyHash> tex_cache_;
+    std::unordered_map<uint64_t, EfbTextureEntry> efb_pool_;
     std::unordered_map<uint32_t, EfbTextureEntry> efb_texs_;
 };
 

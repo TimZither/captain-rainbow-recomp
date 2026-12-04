@@ -1,3 +1,4 @@
+#include <atomic>
 #include <bit>
 #include <cmath>
 #include <cstdint>
@@ -12,12 +13,15 @@
 #include <vector>
 
 #include "analyzer.hpp"
+#include "dol.hpp"
 #include "cr/audio.hpp"
 #include "cr/dispatch.hpp"
 #include "cr/gpu_backend.hpp"
 #include "cr/gx.hpp"
+#include "cr/hle.hpp"
 #include "cr/hle_nand.hpp"
 #include "cr/memory.hpp"
+#include "cr/os_threads.hpp"
 #include "cr/ppc_context.hpp"
 #include "cr/wii_loader.hpp"
 #include "lifter.hpp"
@@ -988,6 +992,701 @@ void test_gpu_backend_render_and_tev() {
     gpu->shutdown();
 }
 
+void test_os_threads_lifecycle_cancel_and_shutdown() {
+    cr::Memory mem;
+    auto& dispatch = cr::DispatchTable::global();
+
+    static cr::hle::OsThreadScheduler* s_sched = nullptr;
+    static std::atomic<int> s_in_guest{0};
+    static std::atomic<int> s_max_concurrent{0};
+    static std::atomic<int> s_worker_runs{0};
+
+    constexpr uint32_t kMainThread = 0x80500000u;
+    constexpr uint32_t kWorkerA    = 0x80501000u;
+    constexpr uint32_t kWorkerB    = 0x80502000u;
+    constexpr uint32_t kWorkerC    = 0x80503000u;
+    constexpr uint32_t kWorkerD    = 0x80504000u;
+    constexpr uint32_t kQueue1     = 0x80510000u;
+    constexpr uint32_t kQueue2     = 0x80510100u;
+
+    constexpr uint32_t kFnSleepReturn = 0x80020100u;
+    constexpr uint32_t kFnSelfCancel  = 0x80020110u;
+    constexpr uint32_t kFnRunAndExit  = 0x80020120u;
+    constexpr uint32_t kFnSleepEver   = 0x80020130u;
+
+    struct Track {
+        static void enter() {
+            const int cur = s_in_guest.fetch_add(1, std::memory_order_acq_rel) + 1;
+            int prev = s_max_concurrent.load(std::memory_order_relaxed);
+            while (cur > prev && !s_max_concurrent.compare_exchange_weak(prev, cur)) {}
+        }
+        static void leave() {
+            s_in_guest.fetch_sub(1, std::memory_order_acq_rel);
+        }
+    };
+
+    dispatch.register_fn(kFnSleepReturn, [](cr::PpcContext& ctx, cr::Memory&) {
+        Track::enter();
+        s_worker_runs.fetch_add(1);
+        Track::leave();
+        s_sched->sleep_thread(kQueue1);
+        Track::enter();
+        ctx.r[3] = ctx.r[3] + 100u;
+        Track::leave();
+    });
+    dispatch.register_fn(kFnSelfCancel, [](cr::PpcContext& ctx, cr::Memory&) {
+        Track::enter();
+        const uint32_t self_addr = ctx.r[3];
+        Track::leave();
+        s_sched->cancel_thread(self_addr);
+    });
+    dispatch.register_fn(kFnRunAndExit, [](cr::PpcContext& ctx, cr::Memory&) {
+        Track::enter();
+        s_worker_runs.fetch_add(1);
+        ctx.r[3] = 0xCAFEu;
+        Track::leave();
+    });
+    dispatch.register_fn(kFnSleepEver, [](cr::PpcContext&, cr::Memory&) {
+        s_sched->sleep_thread(kQueue2);
+    });
+
+    {
+        cr::hle::OsThreadScheduler sched;
+        s_sched = &sched;
+        s_in_guest.store(0);
+        s_max_concurrent.store(0);
+        s_worker_runs.store(0);
+
+        sched.init(mem, kMainThread);
+        CHECK(sched.current_thread_addr() == kMainThread);
+
+        // 1. Self-join must return false cleanly (no infinite spin)
+        uint32_t self_val = 0xDEADu;
+        CHECK(!sched.join_thread(kMainThread, &self_val));
+
+        // 2. High-priority worker preempts on resume, sleeps on queue, wakes, and joins with exit_val
+        CHECK(sched.create_thread(kWorkerA, kFnSleepReturn, 23u, 0x80580000u, 0x4000u, 8, 0));
+        CHECK(sched.resume_thread(kWorkerA) == 1);
+        CHECK(s_worker_runs.load() == 1);
+        sched.wakeup_thread(kQueue1);
+        uint32_t val_a = 0;
+        CHECK(sched.join_thread(kWorkerA, &val_a));
+        CHECK(val_a == 123u);
+
+        // 3. Cancel sleeping worker B from main, then immediately reuse B's exact thread_addr (no deadlock/UAF!)
+        CHECK(sched.create_thread(kWorkerB, kFnSleepEver, 0u, 0x80588000u, 0x4000u, 8, 0));
+        sched.resume_thread(kWorkerB);
+        sched.cancel_thread(kWorkerB);
+        CHECK(sched.create_thread(kWorkerB, kFnRunAndExit, 0u, 0x80588000u, 0x4000u, 8, 0));
+        sched.resume_thread(kWorkerB);
+        uint32_t val_b = 0;
+        CHECK(sched.join_thread(kWorkerB, &val_b));
+        CHECK(val_b == 0xCAFEu);
+
+        // 4. Self-cancel while another worker is ready must preserve single-active-thread invariant
+        CHECK(sched.create_thread(kWorkerD, kFnRunAndExit, 0u, 0x80594000u, 0x4000u, 16, 0));
+        sched.resume_thread(kWorkerD);
+        CHECK(sched.create_thread(kWorkerC, kFnSelfCancel, kWorkerC, 0x80590000u, 0x4000u, 8, 0));
+        sched.resume_thread(kWorkerC);
+        uint32_t val_d = 0;
+        CHECK(sched.join_thread(kWorkerD, &val_d));
+        CHECK(val_d == 0xCAFEu);
+        CHECK(s_max_concurrent.load() <= 1);
+
+        // 5. Destroy stack-allocated scheduler while a worker is still sleeping -> must join cleanly (no ASan UAF!)
+        CHECK(sched.create_thread(kWorkerA, kFnSleepEver, 0u, 0x80580000u, 0x4000u, 8, 0));
+        sched.resume_thread(kWorkerA);
+    }
+    s_sched = nullptr;
+}
+
+void test_hle_boot_retrace_dvd_and_clock() {
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    const fs::path tmp_nand = fs::temp_directory_path(ec) / "cr_unit_test_hle_boot_nand";
+    fs::remove_all(tmp_nand, ec);
+
+    cr::Memory mem;
+    cr::WiiBootImage boot;
+    cr::DispatchTable table;
+    cr::hle::RuntimeConfig cfg;
+    cfg.renderer.headless = true;
+    cfg.renderer.use_gpu = false;
+    cfg.max_frames = 0u;
+    cfg.nand_dir = tmp_nand.string();
+
+    cr::hle::install_r7cj01_hooks(table, mem, boot, cfg);
+    auto& st = cr::hle::RuntimeState::instance();
+
+    auto call_hle = [&](uint32_t addr, cr::PpcContext& ctx) {
+        auto fn = table.lookup_hle(addr);
+        CHECK(fn != nullptr);
+        if (fn) fn(ctx, mem);
+    };
+
+    // 1. Headless OSGetTick must keep advancing monotonically past 16.6ms (20,000 calls) without freezing
+    cr::PpcContext ctx{};
+    call_hle(0x80258D84u, ctx); // OSGetTick
+    const uint32_t t0 = ctx.r[3];
+    uint32_t t_prev = t0;
+    for (int i = 0; i < 20000; ++i) {
+        call_hle(0x80258D84u, ctx);
+        CHECK(ctx.r[3] > t_prev);
+        t_prev = ctx.r[3];
+    }
+    CHECK((t_prev - t0) > 1012000u);
+
+    // 2. VIWaitForRetrace after an empty VBlank must NOT double-present/wipe a subsequent GXCopyDisp frame
+    uint32_t callback_count = 0u;
+    uint32_t last_draw_count = 999u;
+    st.gx->set_frame_callback([&](const cr::gx::FramePacket& fp, const cr::gx::GxFifoProcessor&) {
+        ++callback_count;
+        last_draw_count = static_cast<uint32_t>(fp.draws.size());
+    });
+
+    // Empty VBlank (no draws, no GXCopyDisp): should NOT fire spurious empty present_frame
+    call_hle(0x80267A48u, ctx); // VIWaitForRetrace
+    CHECK(callback_count == 0u);
+
+    // Push a triangle + GXCopyDisp, then call VIWaitForRetrace -> callback must fire ONCE with 1 draw
+    auto push_bp = [&](uint8_t reg, uint32_t val) {
+        const uint8_t pkt[5] = {
+            0x61u, reg,
+            static_cast<uint8_t>((val >> 16u) & 0xFFu),
+            static_cast<uint8_t>((val >> 8u) & 0xFFu),
+            static_cast<uint8_t>(val & 0xFFu),
+        };
+        st.gx->write_wgpipe(pkt, sizeof(pkt));
+    };
+    auto push_cp = [&](uint8_t reg, uint32_t val) {
+        const uint8_t pkt[6] = {
+            0x08u, reg,
+            static_cast<uint8_t>((val >> 24u) & 0xFFu),
+            static_cast<uint8_t>((val >> 16u) & 0xFFu),
+            static_cast<uint8_t>((val >> 8u) & 0xFFu),
+            static_cast<uint8_t>(val & 0xFFu),
+        };
+        st.gx->write_wgpipe(pkt, sizeof(pkt));
+    };
+    push_cp(0x50u, 1u << 9u);
+    push_cp(0x70u, 4u << 1u);
+    uint8_t tri[3 + 24] = {0x90u, 0x00u, 0x03u};
+    const float pts[6] = {-0.5f, -0.5f, 0.5f, -0.5f, 0.0f, 0.5f};
+    for (int i = 0; i < 6; ++i) {
+        const uint32_t b = std::bit_cast<uint32_t>(pts[i]);
+        tri[3 + i * 4 + 0] = static_cast<uint8_t>((b >> 24u) & 0xFFu);
+        tri[3 + i * 4 + 1] = static_cast<uint8_t>((b >> 16u) & 0xFFu);
+        tri[3 + i * 4 + 2] = static_cast<uint8_t>((b >> 8u) & 0xFFu);
+        tri[3 + i * 4 + 3] = static_cast<uint8_t>(b & 0xFFu);
+    }
+    st.gx->write_wgpipe(tri, sizeof(tri));
+    push_bp(0x52u, 1u << 14u); // GXCopyDisp -> presents 1-draw frame
+    CHECK(callback_count == 1u);
+    CHECK(last_draw_count == 1u);
+
+    call_hle(0x80267A48u, ctx); // VIWaitForRetrace -> must NOT fire a 2nd blank present_frame!
+    CHECK(callback_count == 1u);
+    CHECK(last_draw_count == 1u);
+
+    // 3. Failed DVDReadAsyncPrio must transition DVDCommandBlock state from BUSY (1) to FATAL_ERROR (-1)
+    const uint32_t fi_va = 0x80420000u;
+    mem.zero_bytes(fi_va, 0x40u);
+    mem.write32(fi_va + 0x30u, 0xDEADBEEFu); // unknown FST offset
+    mem.write32(fi_va + 0x34u, 64u);
+    ctx.r[3] = fi_va;
+    ctx.r[4] = 0x80430000u;
+    ctx.r[5] = 64u;
+    ctx.r[6] = 0u;
+    ctx.r[7] = 0u;
+    call_hle(0x8025E2B0u, ctx); // DVDReadAsyncPrio
+    CHECK(ctx.r[3] == 1u);
+    CHECK(mem.read32(fi_va + 0x0Cu) == 1u); // DVD_STATE_BUSY before flush
+    call_hle(0x80267A48u, ctx); // VIWaitForRetrace flushes pending DVD read
+    CHECK(mem.read32(fi_va + 0x0Cu) == 0xFFFFFFFFu); // DVD_STATE_FATAL_ERROR (not stuck BUSY!)
+
+    st.shutdown();
+    fs::remove_all(tmp_nand, ec);
+}
+
+void test_gx_tlut_16k_scissor_offset_and_clear_color() {
+    cr::Memory mem;
+    cr::gx::GxFifoProcessor gx(mem);
+
+    std::vector<cr::gx::FramePacket> frames;
+    gx.set_frame_callback([&](const cr::gx::FramePacket& fp, const cr::gx::GxFifoProcessor&) {
+        frames.push_back(fp);
+    });
+
+    auto push_bp = [&](uint8_t reg, uint32_t val) {
+        const uint8_t pkt[5] = {
+            0x61u, reg,
+            static_cast<uint8_t>((val >> 16u) & 0xFFu),
+            static_cast<uint8_t>((val >> 8u) & 0xFFu),
+            static_cast<uint8_t>(val & 0xFFu),
+        };
+        gx.write_wgpipe(pkt, sizeof(pkt));
+    };
+    auto push_cp = [&](uint8_t reg, uint32_t val) {
+        const uint8_t pkt[6] = {
+            0x08u, reg,
+            static_cast<uint8_t>((val >> 24u) & 0xFFu),
+            static_cast<uint8_t>((val >> 16u) & 0xFFu),
+            static_cast<uint8_t>((val >> 8u) & 0xFFu),
+            static_cast<uint8_t>(val & 0xFFu),
+        };
+        gx.write_wgpipe(pkt, sizeof(pkt));
+    };
+    auto push_xf_f32 = [&](uint16_t addr, float f) {
+        const uint32_t bits = std::bit_cast<uint32_t>(f);
+        const uint8_t pkt[9] = {
+            0x10u, 0x00u, 0x00u,
+            static_cast<uint8_t>((addr >> 8u) & 0xFFu),
+            static_cast<uint8_t>(addr & 0xFFu),
+            static_cast<uint8_t>((bits >> 24u) & 0xFFu),
+            static_cast<uint8_t>((bits >> 16u) & 0xFFu),
+            static_cast<uint8_t>((bits >> 8u) & 0xFFu),
+            static_cast<uint8_t>(bits & 0xFFu),
+        };
+        gx.write_wgpipe(pkt, sizeof(pkt));
+    };
+    auto push_tri = [&]() {
+        uint8_t tri[3 + 24] = {0x90u, 0x00u, 0x03u};
+        const float pts[6] = {-0.5f, -0.5f, 0.5f, -0.5f, 0.0f, 0.5f};
+        for (int i = 0; i < 6; ++i) {
+            const uint32_t b = std::bit_cast<uint32_t>(pts[i]);
+            tri[3 + i * 4 + 0] = static_cast<uint8_t>((b >> 24u) & 0xFFu);
+            tri[3 + i * 4 + 1] = static_cast<uint8_t>((b >> 16u) & 0xFFu);
+            tri[3 + i * 4 + 2] = static_cast<uint8_t>((b >> 8u) & 0xFFu);
+            tri[3 + i * 4 + 3] = static_cast<uint8_t>(b & 0xFFu);
+        }
+        gx.write_wgpipe(tri, sizeof(tri));
+    };
+
+    // 1. 16K C14X2 TLUT load (count = 0x400 blocks = 32768 bytes) + entry 10000 RGB565 pure red (0xF800)
+    const uint32_t tlut_va = 0x80300000u;
+    const uint32_t tex_va = 0x80320000u;
+    mem.zero_bytes(tlut_va, 32768u);
+    mem.write16(tlut_va + 10000u * 2u, 0xF800u);
+    mem.zero_bytes(tex_va, 32u);
+    mem.write16(tex_va, 10000u); // pixel 0 -> palette index 10000
+
+    push_bp(0x64u, (tlut_va & 0x1FFFFFFFu) >> 5u);
+    push_bp(0x65u, (0x400u << 10u) | 0u); // 11-bit count = 1024 blocks -> 32768 bytes into TMEM[0]
+
+    push_cp(0x50u, 1u << 9u);
+    push_cp(0x70u, 4u << 1u);
+    push_bp(0x88u, (3u) | (3u << 10u) | (10u << 20u)); // 4x4 C14X2 (format=10)
+    push_bp(0x94u, (tex_va & 0x1FFFFFFFu) >> 5u);
+    push_bp(0x98u, (1u << 10u) | 0u); // tlut_fmt=1 (RGB565), tmem_off=0
+    push_bp(0x28u, 1u << 6u); // stage 0 tex_enable=1
+
+    // 2. GXCopyTex before any draws (draw_end == 0) must be recorded
+    push_bp(0x49u, 0u);
+    push_bp(0x4Au, (63u) | (63u << 10u));
+    push_bp(0x4Bu, (0x00340000u) >> 5u);
+    push_bp(0x4Fu, 0xFF00u); // clear_color = black (A=255, R=0)
+    push_bp(0x50u, 0x0000u); // G=0, B=0
+    push_bp(0x52u, (1u << 11u)); // GXCopyTex with clear_after=1 (black)
+
+    // 3. SCISSOR_OFFSET (BP 0x59) must shift both viewport and scissor origin equally
+    const uint32_t off_x = 342u + 64u;
+    const uint32_t off_y = 342u + 32u;
+    push_bp(0x59u, ((off_x >> 1u) & 0x3FFu) | (((off_y >> 1u) & 0x3FFu) << 10u));
+    push_bp(0x20u, (off_x << 12u) | off_y);
+    push_bp(0x21u, ((off_x + 319u) << 12u) | (off_y + 239u));
+    push_xf_f32(0x101Au, 160.0f); // half_w
+    push_xf_f32(0x101Bu, -120.0f); // half_h
+    push_xf_f32(0x101Du, static_cast<float>(off_x) + 160.0f); // center_x
+    push_xf_f32(0x101Eu, static_cast<float>(off_y) + 120.0f); // center_y
+
+    // 4. CMODE0 blend_subtract with blend_enable=0 must yield blend_subtract == false
+    push_bp(0x41u, (1u << 11u) | 0x18u); // subtract bit set, blend_enable=0
+    push_tri();
+
+    // 5. GXCopyDisp with a different clear color (blue) must NOT overwrite pass-0 clear_color (black)
+    push_bp(0x4Fu, 0xFF00u);
+    push_bp(0x50u, 0x00FFu); // blue for NEXT frame
+    push_bp(0x52u, (1u << 14u) | (1u << 11u));
+
+    CHECK(frames.size() == 1u);
+    if (!frames.empty()) {
+        const auto& fp = frames[0];
+        CHECK(fp.efb_copies.size() == 1u);
+        if (!fp.efb_copies.empty()) {
+            CHECK(fp.efb_copies[0].draw_end == 0u);
+        }
+        // Pass-0 clear_color stays default black, NOT overwritten to blue!
+        CHECK_NEAR(fp.clear_color[2], 0.0f, 1e-4f);
+        CHECK(fp.draws.size() == 1u);
+        if (!fp.draws.empty()) {
+            const auto& dc = fp.draws[0];
+            CHECK_NEAR(dc.vp_x, 0.0f, 1e-3f);
+            CHECK_NEAR(dc.vp_y, 0.0f, 1e-3f);
+            CHECK(dc.scissor_x == 0u && dc.scissor_y == 0u);
+            CHECK(dc.scissor_w == 320u && dc.scissor_h == 240u);
+            CHECK(dc.blend_enable == false && dc.blend_subtract == false);
+            const auto* t = gx.get_or_decode_texture(dc.tex_keys[0], dc.tex_data_hash[0]);
+            CHECK(t != nullptr);
+            if (t && t->rgba8.size() >= 4u) {
+                CHECK(t->rgba8[0] == 255u && t->rgba8[1] == 0u && t->rgba8[2] == 0u);
+            }
+        }
+    }
+
+    // Frame 2 must inherit blue next_frame_clear_color_
+    push_tri();
+    push_bp(0x52u, (1u << 14u));
+    CHECK(frames.size() == 2u);
+    if (frames.size() == 2u) {
+        CHECK_NEAR(frames[1].clear_color[2], 1.0f, 1e-3f);
+    }
+}
+
+void test_audio_pcm_nonloop_ratio_zero_and_multichunk() {
+    cr::Memory mem;
+    cr::AudioEngine audio;
+    std::string err;
+    CHECK(audio.init(true, err));
+
+    const uint32_t pb = 0x80300000u;
+    const uint32_t pcm_va = 0x80302000u;
+    const uint32_t dma_va = 0x80310000u;
+    mem.write32(0x80624C28u, pb);
+    mem.write32(0x80624C34u, 1u);
+
+    // 1. Non-looping 3-sample PCM16 [10000, 20000, 30000] at 1.0x pitch must emit ALL 3 samples then stop
+    mem.write16(pcm_va + 0u, 10000u);
+    mem.write16(pcm_va + 2u, 20000u);
+    mem.write16(pcm_va + 4u, 30000u);
+    const uint32_t pcm_idx = (pcm_va & 0x1FFFFFFFu) / 2u;
+
+    mem.zero_bytes(pb, 0x140u);
+    mem.write16(pb + 0x10u, 1u);      // running = 1
+    mem.write16(pb + 0x14u, 0x8000u); // vol_l = 1.0
+    mem.write16(pb + 0x18u, 0x8000u); // vol_r = 1.0
+    mem.write16(pb + 0x6Au, 0x8000u); // ve_cur = 1.0 (0x8000)
+    mem.write16(pb + 0x6Eu, 0u);      // loop_flag = 0
+    mem.write16(pb + 0x70u, 10u);     // format = 10 (PCM16)
+    mem.write32(pb + 0x76u, pcm_idx + 2u); // end_addr inclusive
+    mem.write32(pb + 0x7Au, pcm_idx);      // cur_addr
+    mem.write32(pb + 0xA6u, 0x00010000u);  // ratio = 1.0
+
+    audio.mix_ax_to_guest_dma(mem, dma_va, 96u * 4u);
+    CHECK(mem.read16(pb + 0x10u) == 0u); // Stopped after draining all 3 samples
+    bool saw_10k = false, saw_20k = false, saw_30k = false;
+    for (uint32_t s = 0; s < 10u; ++s) {
+        const int16_t l = static_cast<int16_t>(mem.read16(dma_va + s * 4u));
+        if (std::abs(l - 10000) <= 4) saw_10k = true;
+        if (std::abs(l - 20000) <= 4) saw_20k = true;
+        if (std::abs(l - 30000) <= 4) saw_30k = true;
+    }
+    CHECK(saw_10k && saw_20k && saw_30k);
+
+    // 2. ratio == 0 pauses playback cleanly (cur_addr must NOT advance)
+    mem.zero_bytes(pb, 0x140u);
+    mem.write16(pb + 0x10u, 1u);
+    mem.write16(pb + 0x14u, 0x8000u);
+    mem.write16(pb + 0x18u, 0x8000u);
+    mem.write16(pb + 0x6Au, 0x8000u);
+    mem.write16(pb + 0x70u, 10u);
+    mem.write32(pb + 0x76u, pcm_idx + 2u);
+    mem.write32(pb + 0x7Au, pcm_idx);
+    mem.write32(pb + 0xA6u, 0u); // ratio = 0
+    audio.mix_ax_to_guest_dma(mem, dma_va, 96u * 4u);
+    CHECK(mem.read16(pb + 0x10u) == 1u);
+    CHECK(mem.read32(pb + 0x7Au) == pcm_idx);
+
+    // 3. Multi-chunk DMA (192 frames = 768 bytes) must ramp ve_delta only once (96 samples, not 192)
+    mem.zero_bytes(pb, 0x140u);
+    mem.write16(pb + 0x10u, 1u);
+    mem.write16(pb + 0x14u, 0x8000u);
+    mem.write16(pb + 0x18u, 0x8000u);
+    mem.write16(pb + 0x6Au, 0u);   // ve_cur = 0
+    mem.write16(pb + 0x6Cu, 100u); // ve_delta = +100
+    mem.write16(pb + 0x6Eu, 1u);   // looping
+    mem.write16(pb + 0x70u, 10u);
+    mem.write32(pb + 0x72u, pcm_idx);
+    mem.write32(pb + 0x76u, pcm_idx + 2u);
+    mem.write32(pb + 0x7Au, pcm_idx);
+    mem.write32(pb + 0xA6u, 0x00010000u);
+    audio.mix_ax_to_guest_dma(mem, dma_va, 192u * 4u);
+    CHECK(mem.read16(pb + 0x6Au) == 9600u);
+
+    audio.shutdown();
+}
+
+void test_nand_partial_safe_write_and_chdir() {
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    const fs::path tmp_root = fs::temp_directory_path(ec) / "cr_unit_test_nand_c2";
+    fs::remove_all(tmp_root, ec);
+
+    cr::Memory mem;
+    cr::DispatchTable table;
+    cr::hle::install_nand_hooks(table, tmp_root.string());
+
+    auto write_cstr = [&](uint32_t addr, const char* s) {
+        mem.write_bytes(addr, s, std::strlen(s) + 1u);
+    };
+    auto call_hle = [&](uint32_t addr, cr::PpcContext& ctx) {
+        auto fn = table.lookup_hle(addr);
+        CHECK(fn != nullptr);
+        if (fn) fn(ctx, mem);
+    };
+
+    const uint32_t kPathAddr = 0x80400000u;
+    const uint32_t kInfoAddr = 0x80400200u;
+    const uint32_t kBufAddr  = 0x80400400u;
+    const uint32_t kSafeBuf  = 0x80401000u;
+
+    cr::PpcContext ctx{};
+    ctx.r[13] = 0x8062AE60u;
+    call_hle(0x802826E0u, ctx); // NANDInit
+
+    // 1. Create "partial.bin" with 18 bytes, then reopen NAND_ACCESS_WRITE (acc=2) and overwrite first 3 bytes
+    write_cstr(kPathAddr, "partial.bin");
+    ctx.r[3] = kPathAddr; ctx.r[4] = 0x3Fu; ctx.r[5] = 0u;
+    call_hle(0x802807DCu, ctx); // NANDCreate
+    CHECK(static_cast<int32_t>(ctx.r[3]) == 0);
+
+    ctx.r[3] = kPathAddr; ctx.r[4] = kInfoAddr; ctx.r[5] = 2u; ctx.r[6] = kSafeBuf; ctx.r[7] = 0x4000u;
+    call_hle(0x8028185Cu, ctx); // NANDSafeOpen
+    mem.write_bytes(kBufAddr, "CAPTAIN_RAINBOW_OK", 18u);
+    ctx.r[3] = kInfoAddr; ctx.r[4] = kBufAddr; ctx.r[5] = 18u;
+    call_hle(0x80280C24u, ctx); // NANDWrite
+    ctx.r[3] = kInfoAddr;
+    call_hle(0x80281C10u, ctx); // NANDSafeClose
+    CHECK(static_cast<int32_t>(ctx.r[3]) == 0);
+
+    // Double-close must return error (< 0)
+    ctx.r[3] = kInfoAddr;
+    call_hle(0x80281C10u, ctx);
+    CHECK(static_cast<int32_t>(ctx.r[3]) < 0);
+
+    // Reopen acc=2 and write "XYZ" at offset 0 -> must preserve remaining 15 bytes!
+    ctx.r[3] = kPathAddr; ctx.r[4] = kInfoAddr; ctx.r[5] = 2u; ctx.r[6] = kSafeBuf; ctx.r[7] = 0x4000u;
+    call_hle(0x8028185Cu, ctx);
+    CHECK(static_cast<int32_t>(ctx.r[3]) == 0);
+    mem.write_bytes(kBufAddr, "XYZ", 3u);
+    ctx.r[3] = kInfoAddr; ctx.r[4] = kBufAddr; ctx.r[5] = 3u;
+    call_hle(0x80280C24u, ctx);
+    ctx.r[3] = kInfoAddr;
+    call_hle(0x80281C10u, ctx);
+    CHECK(static_cast<int32_t>(ctx.r[3]) == 0);
+
+    // Verify full 18-byte content is "XYZTAIN_RAINBOW_OK"
+    std::ifstream ifs(tmp_root / "partial.bin", std::ios::binary);
+    std::string content((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+    CHECK(content == "XYZTAIN_RAINBOW_OK");
+
+    // 2. NANDChangeDir relative normalization + traversal rejection
+    write_cstr(kPathAddr, "subdir");
+    ctx.r[3] = kPathAddr;
+    call_hle(0x80282B78u, ctx); // NANDChangeDir("subdir")
+    CHECK(static_cast<int32_t>(ctx.r[3]) == 0);
+
+    write_cstr(kPathAddr, "..");
+    ctx.r[3] = kPathAddr;
+    call_hle(0x80282B78u, ctx); // NANDChangeDir("..") -> back to home
+    CHECK(static_cast<int32_t>(ctx.r[3]) == 0);
+
+    // Escaping above home must fail
+    write_cstr(kPathAddr, "..");
+    ctx.r[3] = kPathAddr;
+    call_hle(0x80282B78u, ctx);
+    CHECK(static_cast<int32_t>(ctx.r[3]) < 0);
+
+    // Creating a file now must succeed inside save_root
+    write_cstr(kPathAddr, "after_chdir.bin");
+    ctx.r[3] = kPathAddr; ctx.r[4] = 0x3Fu; ctx.r[5] = 0u;
+    call_hle(0x802807DCu, ctx);
+    CHECK(static_cast<int32_t>(ctx.r[3]) == 0);
+    CHECK(fs::exists(tmp_root / "after_chdir.bin", ec));
+
+    // 3. Unmapped info_ptr in NANDSafeOpen must fail cleanly with zero leaked .tmp_ files
+    write_cstr(kPathAddr, "partial.bin");
+    ctx.r[3] = kPathAddr; ctx.r[4] = 0x70000000u; ctx.r[5] = 2u; ctx.r[6] = kSafeBuf; ctx.r[7] = 0x4000u;
+    call_hle(0x8028185Cu, ctx);
+    CHECK(static_cast<int32_t>(ctx.r[3]) < 0);
+    size_t leaked_tmp = 0;
+    for (const auto& ent : fs::directory_iterator(tmp_root, ec)) {
+        if (ent.path().filename().string().find(".tmp_") != std::string::npos) ++leaked_tmp;
+    }
+    CHECK(leaked_tmp == 0u);
+
+    cr::hle::shutdown_nand();
+    fs::remove_all(tmp_root, ec);
+}
+
+void test_lifter_ub_free_oe_atomic_and_mftb() {
+    cr::recomp::Lifter lifter;
+    cr::recomp::FunctionInfo fn;
+    fn.start = 0x80004000u;
+    fn.end = 0x80004020u;
+    fn.name = "sub_80004000";
+    cr::recomp::AnalysisResult analysis;
+    cr::recomp::LiftStats stats;
+
+    // 1. Verify mulli, mullw, neg (no signed overflow UB), addo. (OE=1,Rc=1), lwarx, stwcx., mftb
+    const uint32_t insns[] = {
+        (7u << 26u) | (3u << 21u) | (4u << 16u) | 0x7FFFu,                          // mulli r3, r4, 32767
+        (31u << 26u) | (3u << 21u) | (4u << 16u) | (5u << 11u) | (235u << 1u),      // mullw r3, r4, r5
+        (31u << 26u) | (3u << 21u) | (4u << 16u) | (104u << 1u),                    // neg r3, r4
+        (31u << 26u) | (3u << 21u) | (4u << 16u) | (5u << 11u) | (1u << 10u) | (266u << 1u) | 1u, // addo. r3, r4, r5
+        (31u << 26u) | (6u << 21u) | (0u << 16u) | (4u << 11u) | (20u << 1u),       // lwarx r6, 0, r4
+        (31u << 26u) | (7u << 21u) | (0u << 16u) | (4u << 11u) | (150u << 1u) | 1u, // stwcx. r7, 0, r4
+        (31u << 26u) | (8u << 21u) | (12u << 16u) | (8u << 11u) | (371u << 1u),     // mftb r8 (tbr=268 -> (12<<5)|8)
+    };
+    std::ostringstream oss;
+    uint32_t pc = fn.start;
+    for (uint32_t w : insns) {
+        CHECK(lifter.lift_instruction(pc, w, fn, analysis, oss, stats));
+        pc += 4u;
+    }
+    CHECK(stats.unknown_instructions == 0u);
+    const std::string code = oss.str();
+    CHECK(code.find("static_cast<int32_t>(ctx.r[4]) *") == std::string::npos); // no signed mul UB
+    CHECK(code.find("-static_cast<int32_t>") == std::string::npos);            // no signed neg UB
+    CHECK(code.find("ctx.set_ov(cr::PpcContext::add_ov(a, b, r));") != std::string::npos);
+    CHECK(code.find("ctx.reserve_valid = true;") != std::string::npos);
+    CHECK(code.find("ctx.reserve_valid && (ctx.reserve_addr == ea)") != std::string::npos);
+
+    // 2. Trailing label on zero-word must emit `;` before `}` (valid C++20)
+    std::vector<uint8_t> raw_dol(0x108u, 0u);
+    auto put32 = [&](size_t off, uint32_t v) {
+        raw_dol[off + 0] = static_cast<uint8_t>((v >> 24u) & 0xFFu);
+        raw_dol[off + 1] = static_cast<uint8_t>((v >> 16u) & 0xFFu);
+        raw_dol[off + 2] = static_cast<uint8_t>((v >> 8u) & 0xFFu);
+        raw_dol[off + 3] = static_cast<uint8_t>(v & 0xFFu);
+    };
+    put32(0x00u, 0x100u);      // text0 off
+    put32(0x48u, 0x80004000u); // text0 va
+    put32(0x90u, 8u);          // text0 size
+    put32(0xE0u, 0x80004000u); // entry
+    put32(0x100u, 0x4E800020u); // blr
+    put32(0x104u, 0x00000000u); // trailing zero word
+    cr::recomp::DolImage dol;
+    std::string derr;
+    CHECK(dol.load_from_bytes(raw_dol, derr));
+    cr::recomp::FunctionInfo fn2;
+    fn2.start = 0x80004000u;
+    fn2.end = 0x80004008u;
+    fn2.name = "sub_trailing";
+    fn2.local_labels.insert(0x80004004u);
+    std::ostringstream fn_oss;
+    lifter.emit_function(dol, fn2, analysis, fn_oss, stats);
+    const std::string fn_code = fn_oss.str();
+    CHECK(fn_code.find("L_80004004:\n    ;\n}") != std::string::npos);
+
+    // 3. PpcContext::read_spr(268) (mftb) must advance monotonically (never stay 0)
+    cr::PpcContext ctx;
+    const uint32_t tb1 = ctx.read_spr(268u);
+    const uint32_t tb2 = ctx.read_spr(268u);
+    CHECK(tb2 > tb1);
+    CHECK(cr::PpcContext::add_ov(0x7FFFFFFFu, 1u, 0x80000000u));
+    CHECK(!cr::PpcContext::add_ov(10u, 20u, 30u));
+    CHECK(cr::PpcContext::mullw_ov(0x10000u, 0x10000u));
+    CHECK(!cr::PpcContext::mullw_ov(100u, 200u));
+}
+
+void test_analyzer_jump_table_clobber_and_switch_span() {
+    // Build a synthetic DOL with:
+    //   .text0 @ 0x80004000 (14 words = 0x38 bytes): non-extabindex switch where r4 holds a decoy .data ptr
+    //     before being clobbered by rlwinm r4, r3, 2, 28, 29, while r5 holds the real jump table @ 0x80100010.
+    //   .data0 @ 0x80100000 (0x20 bytes): decoy word at +0x00, 2-entry jump table [0x80004028, 0x80004030] at +0x10.
+    const uint32_t text_words[] = {
+        (15u << 26u) | (4u << 21u) | (0u << 16u) | 0x8010u,                     // 0x4000: lis r4, 0x8010
+        (14u << 26u) | (4u << 21u) | (4u << 16u) | 0x0000u,                     // 0x4004: addi r4, r4, 0 (decoy .data ptr)
+        (21u << 26u) | (3u << 21u) | (4u << 16u) | (2u << 11u) | (28u << 6u) | (29u << 1u), // 0x4008: rlwinm r4, r3, 2, 28, 29 (clobbers r4!)
+        (15u << 26u) | (5u << 21u) | (0u << 16u) | 0x8010u,                     // 0x400C: lis r5, 0x8010
+        (14u << 26u) | (5u << 21u) | (5u << 16u) | 0x0010u,                     // 0x4010: addi r5, r5, 0x10 (real jtbl)
+        (31u << 26u) | (0u << 21u) | (4u << 16u) | (5u << 11u) | (23u << 1u),   // 0x4014: lwzx r0, r4, r5
+        0x7C0903A6u,                                                            // 0x4018: mtctr r0
+        0x4E800420u,                                                            // 0x401C: bctr
+        0x60000000u,                                                            // 0x4020: nop
+        0x60000000u,                                                            // 0x4024: nop
+        (14u << 26u) | (3u << 21u) | (0u << 16u) | 1u,                          // 0x4028: case0: li r3, 1
+        0x4E800020u,                                                            // 0x402C: blr
+        (14u << 26u) | (3u << 21u) | (0u << 16u) | 2u,                          // 0x4030: case1: li r3, 2
+        0x4E800020u,                                                            // 0x4034: blr
+    };
+    const uint32_t data_words[] = {
+        0x12345678u, 0x00000000u, 0x00000000u, 0x00000000u, // 0x80100000..0x8010000C (decoy)
+        0x80004028u, 0x80004030u, 0x00000000u, 0x00000000u, // 0x80100010: real 2-entry jump table
+    };
+
+    const uint32_t text_sz = static_cast<uint32_t>(sizeof(text_words));
+    const uint32_t data_sz = static_cast<uint32_t>(sizeof(data_words));
+    std::vector<uint8_t> raw(0x100u + text_sz + data_sz, 0u);
+    auto put32 = [&](size_t off, uint32_t v) {
+        raw[off + 0] = static_cast<uint8_t>((v >> 24u) & 0xFFu);
+        raw[off + 1] = static_cast<uint8_t>((v >> 16u) & 0xFFu);
+        raw[off + 2] = static_cast<uint8_t>((v >> 8u) & 0xFFu);
+        raw[off + 3] = static_cast<uint8_t>(v & 0xFFu);
+    };
+    put32(0x00u, 0x100u);              // text0 off
+    put32(0x48u, 0x80004000u);         // text0 addr
+    put32(0x90u, text_sz);             // text0 size
+    put32(0x1Cu, 0x100u + text_sz);    // data0 off
+    put32(0x64u, 0x80100000u);         // data0 addr
+    put32(0xACu, data_sz);             // data0 size
+    put32(0xE0u, 0x80004000u);         // entry
+    for (size_t i = 0; i < sizeof(text_words) / 4u; ++i) put32(0x100u + i * 4u, text_words[i]);
+    for (size_t i = 0; i < sizeof(data_words) / 4u; ++i) put32(0x100u + text_sz + i * 4u, data_words[i]);
+
+    cr::recomp::DolImage dol;
+    std::string err;
+    CHECK(dol.load_from_bytes(raw, err));
+
+    cr::recomp::Analyzer analyzer;
+    const auto res = analyzer.analyze(dol);
+    CHECK(res.jump_table_count == 1u);
+    CHECK(res.functions.size() == 1u); // case1 must NOT be split across case0's blr!
+    if (!res.functions.empty()) {
+        const auto& f = res.functions[0];
+        CHECK(f.start == 0x80004000u && f.end == 0x80004038u);
+        CHECK(f.jump_tables.size() == 1u);
+        if (!f.jump_tables.empty()) {
+            const auto& jt = f.jump_tables.at(0x8000401Cu);
+            CHECK(jt.table_addr == 0x80100010u);
+            CHECK(jt.targets.size() == 2u);
+            if (jt.targets.size() == 2u) {
+                CHECK(jt.targets[0] == 0x80004028u && jt.targets[1] == 0x80004030u);
+            }
+        }
+    }
+}
+
+void test_dol_malformed_bounds() {
+    auto put32 = [](std::vector<uint8_t>& buf, size_t off, uint32_t v) {
+        buf[off + 0] = static_cast<uint8_t>((v >> 24u) & 0xFFu);
+        buf[off + 1] = static_cast<uint8_t>((v >> 16u) & 0xFFu);
+        buf[off + 2] = static_cast<uint8_t>((v >> 8u) & 0xFFu);
+        buf[off + 3] = static_cast<uint8_t>(v & 0xFFu);
+    };
+
+    // 1. 32-bit virtual address wraparound must be rejected
+    std::vector<uint8_t> wrap_dol(0x108u, 0u);
+    put32(wrap_dol, 0x00u, 0x100u);
+    put32(wrap_dol, 0x48u, 0xFFFFFFFCu);
+    put32(wrap_dol, 0x90u, 8u);
+    cr::recomp::DolImage dol;
+    std::string err;
+    CHECK(!dol.load_from_bytes(wrap_dol, err));
+    CHECK(dol.text_sections().empty());
+
+    // 2. Partial load failure (section 0 valid, section 1 truncated) must leave zero sections behind
+    std::vector<uint8_t> part_dol(0x104u, 0u);
+    put32(part_dol, 0x00u, 0x100u);
+    put32(part_dol, 0x48u, 0x80004000u);
+    put32(part_dol, 0x90u, 4u);
+    put32(part_dol, 0x04u, 0x100u);
+    put32(part_dol, 0x4Cu, 0x80005000u);
+    put32(part_dol, 0x94u, 64u); // exceeds file size
+    CHECK(!dol.load_from_bytes(part_dol, err));
+    CHECK(dol.text_sections().empty());
+}
+
 } // namespace
 
 int main() {
@@ -1004,6 +1703,14 @@ int main() {
     test_gx_disp_rect_swap_and_invalidation();
     test_wii_loader_case_insensitive();
     test_gpu_backend_render_and_tev();
+    test_os_threads_lifecycle_cancel_and_shutdown();
+    test_hle_boot_retrace_dvd_and_clock();
+    test_gx_tlut_16k_scissor_offset_and_clear_color();
+    test_audio_pcm_nonloop_ratio_zero_and_multichunk();
+    test_nand_partial_safe_write_and_chdir();
+    test_lifter_ub_free_oe_atomic_and_mftb();
+    test_analyzer_jump_table_clobber_and_switch_span();
+    test_dol_malformed_bounds();
 
     if (g_failures == 0) {
         std::printf("All PPC runtime & lifter tests PASSED!\n");

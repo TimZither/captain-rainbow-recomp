@@ -20,80 +20,108 @@ constexpr uint16_t kOsStateMoribund = 8u;
 
 } // namespace
 
+OsThreadScheduler::OsThreadScheduler()
+    : state_(std::make_shared<SchedulerState>()) {}
+
 OsThreadScheduler::~OsThreadScheduler() {
     shutdown();
 }
 
+uint32_t OsThreadScheduler::current_thread_addr() const noexcept {
+    return state_ ? state_->active_thread_addr.load(std::memory_order_acquire) : 0u;
+}
+
 void OsThreadScheduler::init(Memory& mem, uint32_t main_thread_addr) {
     shutdown();
-    std::lock_guard<std::mutex> lk(mtx_);
-    mem_ = &mem;
-    main_thread_addr_ = main_thread_addr;
-    active_thread_addr_.store(main_thread_addr, std::memory_order_release);
+    state_ = std::make_shared<SchedulerState>();
+    auto& st = *state_;
+    std::lock_guard<std::mutex> lk(st.mtx);
+    st.mem = &mem;
+    st.main_thread_addr = main_thread_addr;
+    st.active_thread_addr.store(main_thread_addr, std::memory_order_release);
     tls_thread_addr = main_thread_addr;
-    shutting_down_.store(false);
-    threads_.clear();
+    st.shutting_down.store(false, std::memory_order_release);
+    st.threads.clear();
 
-    auto main_t = std::make_unique<GuestThread>();
+    auto main_t = std::make_shared<GuestThread>();
     main_t->addr = main_thread_addr;
     main_t->priority = 16;
     main_t->suspend_count = 0;
     main_t->state = State::Running;
     main_t->is_main = true;
     main_t->host_started = true;
-    threads_[main_thread_addr] = std::move(main_t);
+    st.threads[main_thread_addr] = std::move(main_t);
 
-    sync_current_thread_mem_locked();
-    initialized_ = true;
+    sync_current_thread_mem_locked(st);
+    st.initialized = true;
 }
 
 void OsThreadScheduler::shutdown() {
+    if (!state_) {
+        return;
+    }
+    auto st_ptr = state_;
+    auto& st = *st_ptr;
     std::vector<std::thread> to_join;
     {
-        std::lock_guard<std::mutex> lk(mtx_);
-        if (!initialized_) {
+        std::lock_guard<std::mutex> lk(st.mtx);
+        if (!st.initialized) {
             return;
         }
-        shutting_down_.store(true);
-        cv_.notify_all();
-        for (auto& [addr, gt] : threads_) {
-            if (gt && gt->host_thread.joinable()) {
-                to_join.push_back(std::move(gt->host_thread));
+        st.shutting_down.store(true, std::memory_order_release);
+        for (auto& [addr, gt] : st.threads) {
+            if (gt && !gt->is_main) {
+                gt->cancelled = true;
+                gt->state = State::Dead;
+                if (gt->host_thread.joinable()) {
+                    to_join.push_back(std::move(gt->host_thread));
+                }
             }
         }
-        initialized_ = false;
+        st.initialized = false;
+        st.cv.notify_all();
     }
+    const auto self_id = std::this_thread::get_id();
     for (auto& t : to_join) {
         if (t.joinable()) {
-            t.detach(); // Avoid hanging on exit if a guest worker is mid-compute
+            if (t.get_id() == self_id) {
+                t.detach();
+            } else {
+                t.join();
+            }
         }
     }
-}
-
-void OsThreadScheduler::sync_current_thread_mem_locked() {
-    const uint32_t active = active_thread_addr_.load(std::memory_order_relaxed);
-    if (mem_ && active != 0u) {
-        mem_->write32(0x800000E4u, active);
+    {
+        std::lock_guard<std::mutex> lk(st.mtx);
+        st.threads.clear();
+        st.mem = nullptr;
     }
 }
 
-void OsThreadScheduler::wake_joiners_locked(uint32_t thread_addr) {
+void OsThreadScheduler::sync_current_thread_mem_locked(SchedulerState& st) {
+    const uint32_t active = st.active_thread_addr.load(std::memory_order_relaxed);
+    if (st.mem && active != 0u) {
+        st.mem->write32(0x800000E4u, active);
+    }
+}
+
+void OsThreadScheduler::wake_joiners_locked(SchedulerState& st, uint32_t thread_addr) {
     const uint32_t join_q = thread_addr + 0x2F0u;
-    for (auto& [a, other] : threads_) {
+    for (auto& [a, other] : st.threads) {
         if (other && other->state == State::Sleeping && other->sleep_queue == join_q) {
             other->sleep_queue = 0;
             other->state = (other->suspend_count > 0) ? State::Suspended : State::Ready;
-            other->ready_seq = ++seq_counter_;
-            if (other->state == State::Ready && mem_) {
-                mem_->write16(a + 0x2C8u, kOsStateReady);
+            other->ready_seq = ++st.seq_counter;
+            if (other->state == State::Ready && st.mem) {
+                st.mem->write16(a + 0x2C8u, kOsStateReady);
             }
         }
     }
 }
 
-void OsThreadScheduler::pick_next_locked(uint32_t exclude_addr) {
+void OsThreadScheduler::pick_next_locked(SchedulerState& st, uint32_t exclude_addr) {
     GuestThread* best = nullptr;
-    for (auto& [addr, gt] : threads_) {
+    for (auto& [addr, gt] : st.threads) {
         if (!gt || gt->state == State::Dead || gt->state == State::Suspended || gt->state == State::Sleeping) {
             continue;
         }
@@ -107,8 +135,8 @@ void OsThreadScheduler::pick_next_locked(uint32_t exclude_addr) {
     }
 
     if (!best && exclude_addr != 0u) {
-        auto it = threads_.find(exclude_addr);
-        if (it != threads_.end() && it->second->state != State::Dead &&
+        auto it = st.threads.find(exclude_addr);
+        if (it != st.threads.end() && it->second->state != State::Dead &&
             it->second->state != State::Suspended && it->second->state != State::Sleeping) {
             best = it->second.get();
         }
@@ -116,8 +144,8 @@ void OsThreadScheduler::pick_next_locked(uint32_t exclude_addr) {
 
     // Fallback to main thread if nothing else is runnable (prevents deadlock on unhooked interrupts)
     if (!best) {
-        auto mit = threads_.find(main_thread_addr_);
-        if (mit != threads_.end() && mit->second->state != State::Dead) {
+        auto mit = st.threads.find(st.main_thread_addr);
+        if (mit != st.threads.end() && mit->second->state != State::Dead) {
             mit->second->state = State::Ready;
             mit->second->sleep_queue = 0;
             best = mit->second.get();
@@ -125,31 +153,37 @@ void OsThreadScheduler::pick_next_locked(uint32_t exclude_addr) {
     }
 
     if (best) {
-        const uint32_t cur_active = active_thread_addr_.load(std::memory_order_relaxed);
+        const uint32_t cur_active = st.active_thread_addr.load(std::memory_order_relaxed);
         if (cur_active != best->addr) {
-            auto prev = threads_.find(cur_active);
-            if (prev != threads_.end() && prev->second->state == State::Running) {
+            auto prev = st.threads.find(cur_active);
+            if (prev != st.threads.end() && prev->second->state == State::Running) {
                 prev->second->state = State::Ready;
-                prev->second->ready_seq = ++seq_counter_;
-                if (mem_) mem_->write16(prev->second->addr + 0x2C8u, kOsStateReady);
+                prev->second->ready_seq = ++st.seq_counter;
+                if (st.mem) st.mem->write16(prev->second->addr + 0x2C8u, kOsStateReady);
             }
-            active_thread_addr_.store(best->addr, std::memory_order_release);
+            st.active_thread_addr.store(best->addr, std::memory_order_release);
         }
         best->state = State::Running;
-        if (mem_) mem_->write16(best->addr + 0x2C8u, kOsStateRunning);
-        sync_current_thread_mem_locked();
+        if (st.mem) st.mem->write16(best->addr + 0x2C8u, kOsStateRunning);
+        sync_current_thread_mem_locked(st);
     }
-    cv_.notify_all();
+    st.cv.notify_all();
 }
 
-void OsThreadScheduler::wait_until_active_locked(std::unique_lock<std::mutex>& lk, uint32_t my_addr) {
-    cv_.wait(lk, [&] {
-        return shutting_down_.load() || active_thread_addr_.load(std::memory_order_acquire) == my_addr;
+void OsThreadScheduler::wait_until_active_locked(SchedulerState& st,
+                                                 std::unique_lock<std::mutex>& lk,
+                                                 const std::shared_ptr<GuestThread>& self) {
+    const uint32_t my_addr = self->addr;
+    st.cv.wait(lk, [&] {
+        return st.shutting_down.load(std::memory_order_acquire) ||
+               self->cancelled ||
+               self->state == State::Dead ||
+               st.active_thread_addr.load(std::memory_order_acquire) == my_addr;
     });
-    if (shutting_down_.load()) {
+    if (st.shutting_down.load(std::memory_order_acquire) || self->cancelled || self->state == State::Dead) {
         throw ThreadExitSignal{0};
     }
-    sync_current_thread_mem_locked();
+    sync_current_thread_mem_locked(st);
 }
 
 bool OsThreadScheduler::create_thread(uint32_t thread_addr,
@@ -159,43 +193,48 @@ bool OsThreadScheduler::create_thread(uint32_t thread_addr,
                                       uint32_t stack_size,
                                       int32_t priority,
                                       uint16_t attr) {
-    std::thread dead_host_thread;
+    auto& st = *state_;
+    std::thread old_host_thread;
     {
-        std::lock_guard<std::mutex> lk(mtx_);
-        if (!mem_ || thread_addr == 0u || func_addr == 0u) {
+        std::lock_guard<std::mutex> lk(st.mtx);
+        if (!st.mem || thread_addr == 0u || func_addr == 0u) {
             return false;
         }
-        // Clean up any prior dead thread reusing this same guest OSThread struct
-        if (auto prev = threads_.find(thread_addr); prev != threads_.end()) {
+        // Cleanly cancel, wake, and reclaim any prior thread reusing this same guest OSThread struct
+        if (auto prev = st.threads.find(thread_addr); prev != st.threads.end()) {
+            prev->second->cancelled = true;
+            prev->second->state = State::Dead;
+            prev->second->sleep_queue = 0;
             if (prev->second->host_thread.joinable()) {
-                if (prev->second->state == State::Dead) {
-                    dead_host_thread = std::move(prev->second->host_thread);
-                } else {
-                    prev->second->host_thread.detach();
-                }
+                old_host_thread = std::move(prev->second->host_thread);
             }
-            threads_.erase(prev);
+            st.threads.erase(prev);
+            st.cv.notify_all();
         }
     }
-    if (dead_host_thread.joinable()) {
-        dead_host_thread.join();
+    if (old_host_thread.joinable()) {
+        if (old_host_thread.get_id() == std::this_thread::get_id()) {
+            old_host_thread.detach();
+        } else {
+            old_host_thread.join();
+        }
     }
 
-    std::lock_guard<std::mutex> lk(mtx_);
-    if (!mem_) {
+    std::lock_guard<std::mutex> lk(st.mtx);
+    if (!st.mem || st.shutting_down.load(std::memory_order_acquire)) {
         return false;
     }
 
-    mem_->zero_bytes(thread_addr, 0x318u);
-    mem_->write16(thread_addr + 0x2C8u, kOsStateReady);
-    mem_->write16(thread_addr + 0x2CAu, attr);
-    mem_->write32(thread_addr + 0x2CCu, 1u); // suspend = 1
-    mem_->write32(thread_addr + 0x2D0u, static_cast<uint32_t>(priority));
-    mem_->write32(thread_addr + 0x2D4u, static_cast<uint32_t>(priority));
-    mem_->write32(thread_addr + 0x304u, stack_top);
-    mem_->write32(thread_addr + 0x308u, stack_top - stack_size);
+    st.mem->zero_bytes(thread_addr, 0x318u);
+    st.mem->write16(thread_addr + 0x2C8u, kOsStateReady);
+    st.mem->write16(thread_addr + 0x2CAu, attr);
+    st.mem->write32(thread_addr + 0x2CCu, 1u); // suspend = 1
+    st.mem->write32(thread_addr + 0x2D0u, static_cast<uint32_t>(priority));
+    st.mem->write32(thread_addr + 0x2D4u, static_cast<uint32_t>(priority));
+    st.mem->write32(thread_addr + 0x304u, stack_top);
+    st.mem->write32(thread_addr + 0x308u, stack_top - stack_size);
 
-    auto gt = std::make_unique<GuestThread>();
+    auto gt = std::make_shared<GuestThread>();
     gt->addr = thread_addr;
     gt->func = func_addr;
     gt->param = param;
@@ -204,18 +243,19 @@ bool OsThreadScheduler::create_thread(uint32_t thread_addr,
     gt->priority = priority;
     gt->suspend_count = 1;
     gt->state = State::Suspended;
-    threads_[thread_addr] = std::move(gt);
+    st.threads[thread_addr] = std::move(gt);
     return true;
 }
 
-void OsThreadScheduler::worker_entry(GuestThread* gt) {
+void OsThreadScheduler::worker_entry(std::shared_ptr<SchedulerState> state, std::shared_ptr<GuestThread> gt) {
+    auto& st = *state;
     const uint32_t my_addr = gt->addr;
     tls_thread_addr = my_addr;
 
     {
-        std::unique_lock<std::mutex> lk(mtx_);
+        std::unique_lock<std::mutex> lk(st.mtx);
         try {
-            wait_until_active_locked(lk, my_addr);
+            wait_until_active_locked(st, lk, gt);
         } catch (const ThreadExitSignal&) {
             return;
         }
@@ -230,54 +270,57 @@ void OsThreadScheduler::worker_entry(GuestThread* gt) {
 
     uint32_t retval = 0;
     try {
-        DispatchTable::global().call(ctx, *mem_, gt->func);
+        DispatchTable::global().call(ctx, *st.mem, gt->func);
         retval = ctx.r[3];
     } catch (const ThreadExitSignal& sig) {
         retval = sig.exit_val;
     }
 
-    std::lock_guard<std::mutex> lk(mtx_);
-    if (shutting_down_.load()) {
+    std::lock_guard<std::mutex> lk(st.mtx);
+    if (st.shutting_down.load(std::memory_order_acquire) || gt->cancelled) {
+        // Already cancelled/shutdown by another thread; do not clobber active_thread_addr or guest RAM.
         return;
     }
     gt->exit_val = retval;
     gt->state = State::Dead;
-    if (mem_) {
-        mem_->write16(my_addr + 0x2C8u, kOsStateMoribund);
-        mem_->write32(my_addr + 0x30Cu, retval);
+    if (st.mem) {
+        st.mem->write16(my_addr + 0x2C8u, kOsStateMoribund);
+        st.mem->write32(my_addr + 0x30Cu, retval);
     }
     // Wake any thread joining on this thread (queueJoin at +0x2F0)
-    wake_joiners_locked(my_addr);
-    pick_next_locked(my_addr);
+    wake_joiners_locked(st, my_addr);
+    pick_next_locked(st, my_addr);
 }
 
 int32_t OsThreadScheduler::resume_thread(uint32_t thread_addr) {
-    std::unique_lock<std::mutex> lk(mtx_);
-    auto it = threads_.find(thread_addr);
-    if (it == threads_.end()) {
+    auto& st = *state_;
+    std::unique_lock<std::mutex> lk(st.mtx);
+    auto it = st.threads.find(thread_addr);
+    if (it == st.threads.end()) {
         return 0;
     }
-    GuestThread* gt = it->second.get();
+    auto gt = it->second;
     const int32_t prev_suspend = gt->suspend_count;
     if (gt->suspend_count > 0) {
         --gt->suspend_count;
-        if (mem_) mem_->write32(thread_addr + 0x2CCu, static_cast<uint32_t>(gt->suspend_count));
+        if (st.mem) st.mem->write32(thread_addr + 0x2CCu, static_cast<uint32_t>(gt->suspend_count));
     }
     if (gt->suspend_count == 0 && gt->state == State::Suspended) {
         gt->state = State::Ready;
-        gt->ready_seq = ++seq_counter_;
-        if (mem_) mem_->write16(thread_addr + 0x2C8u, kOsStateReady);
+        gt->ready_seq = ++st.seq_counter;
+        if (st.mem) st.mem->write16(thread_addr + 0x2C8u, kOsStateReady);
         if (!gt->host_started && !gt->is_main) {
             gt->host_started = true;
-            gt->host_thread = std::thread(&OsThreadScheduler::worker_entry, this, gt);
+            gt->host_thread = std::thread(&OsThreadScheduler::worker_entry, state_, gt);
         }
         // Preempt if resumed thread has strictly higher priority than current
-        const uint32_t my_addr = tls_thread_addr ? tls_thread_addr : active_thread_addr_.load(std::memory_order_relaxed);
-        auto cur_it = threads_.find(my_addr);
-        if (cur_it != threads_.end() && gt->priority < cur_it->second->priority) {
-            pick_next_locked(0u);
-            if (active_thread_addr_.load(std::memory_order_relaxed) != my_addr) {
-                wait_until_active_locked(lk, my_addr);
+        const uint32_t my_addr = tls_thread_addr ? tls_thread_addr : st.active_thread_addr.load(std::memory_order_relaxed);
+        auto cur_it = st.threads.find(my_addr);
+        if (cur_it != st.threads.end() && gt->priority < cur_it->second->priority) {
+            auto self = cur_it->second;
+            pick_next_locked(st, 0u);
+            if (st.active_thread_addr.load(std::memory_order_relaxed) != my_addr) {
+                wait_until_active_locked(st, lk, self);
             }
         }
     }
@@ -285,58 +328,63 @@ int32_t OsThreadScheduler::resume_thread(uint32_t thread_addr) {
 }
 
 int32_t OsThreadScheduler::suspend_thread(uint32_t thread_addr) {
-    std::unique_lock<std::mutex> lk(mtx_);
-    auto it = threads_.find(thread_addr);
-    if (it == threads_.end()) {
+    auto& st = *state_;
+    std::unique_lock<std::mutex> lk(st.mtx);
+    auto it = st.threads.find(thread_addr);
+    if (it == st.threads.end()) {
         return 0;
     }
-    GuestThread* gt = it->second.get();
+    auto gt = it->second;
     const int32_t prev = gt->suspend_count;
     ++gt->suspend_count;
-    if (mem_) mem_->write32(thread_addr + 0x2CCu, static_cast<uint32_t>(gt->suspend_count));
+    if (st.mem) st.mem->write32(thread_addr + 0x2CCu, static_cast<uint32_t>(gt->suspend_count));
     if (gt->state == State::Running || gt->state == State::Ready) {
         gt->state = State::Suspended;
     }
-    const uint32_t my_addr = tls_thread_addr ? tls_thread_addr : active_thread_addr_.load(std::memory_order_relaxed);
+    const uint32_t my_addr = tls_thread_addr ? tls_thread_addr : st.active_thread_addr.load(std::memory_order_relaxed);
     if (thread_addr == my_addr) {
-        pick_next_locked(my_addr);
-        wait_until_active_locked(lk, my_addr);
+        pick_next_locked(st, my_addr);
+        wait_until_active_locked(st, lk, gt);
     }
     return prev;
 }
 
 void OsThreadScheduler::sleep_thread(uint32_t queue_addr) {
-    std::unique_lock<std::mutex> lk(mtx_);
-    const uint32_t my_addr = tls_thread_addr ? tls_thread_addr : active_thread_addr_.load(std::memory_order_relaxed);
-    auto it = threads_.find(my_addr);
-    if (it == threads_.end()) {
+    auto& st = *state_;
+    std::unique_lock<std::mutex> lk(st.mtx);
+    const uint32_t my_addr = tls_thread_addr ? tls_thread_addr : st.active_thread_addr.load(std::memory_order_relaxed);
+    auto it = st.threads.find(my_addr);
+    if (it == st.threads.end()) {
         return;
     }
-    GuestThread* gt = it->second.get();
+    auto gt = it->second;
     gt->state = State::Sleeping;
     gt->sleep_queue = queue_addr;
-    if (mem_) mem_->write16(my_addr + 0x2C8u, kOsStateWaiting);
+    if (st.mem) st.mem->write16(my_addr + 0x2C8u, kOsStateWaiting);
 
-    pick_next_locked(my_addr);
-    wait_until_active_locked(lk, my_addr);
+    pick_next_locked(st, my_addr);
+    wait_until_active_locked(st, lk, gt);
 }
 
 void OsThreadScheduler::wakeup_thread(uint32_t queue_addr) {
-    std::unique_lock<std::mutex> lk(mtx_);
+    auto& st = *state_;
+    std::unique_lock<std::mutex> lk(st.mtx);
     bool woke_higher = false;
-    const uint32_t my_addr = tls_thread_addr ? tls_thread_addr : active_thread_addr_.load(std::memory_order_relaxed);
+    const uint32_t my_addr = tls_thread_addr ? tls_thread_addr : st.active_thread_addr.load(std::memory_order_relaxed);
     int32_t my_prio = 16;
-    if (auto cur = threads_.find(my_addr); cur != threads_.end()) {
+    std::shared_ptr<GuestThread> self;
+    if (auto cur = st.threads.find(my_addr); cur != st.threads.end()) {
         my_prio = cur->second->priority;
+        self = cur->second;
     }
 
-    for (auto& [addr, gt] : threads_) {
+    for (auto& [addr, gt] : st.threads) {
         if (gt && gt->state == State::Sleeping && gt->sleep_queue == queue_addr) {
             gt->sleep_queue = 0;
             gt->state = (gt->suspend_count > 0) ? State::Suspended : State::Ready;
-            gt->ready_seq = ++seq_counter_;
+            gt->ready_seq = ++st.seq_counter;
             if (gt->state == State::Ready) {
-                if (mem_) mem_->write16(addr + 0x2C8u, kOsStateReady);
+                if (st.mem) st.mem->write16(addr + 0x2C8u, kOsStateReady);
                 if (gt->priority < my_prio) {
                     woke_higher = true;
                 }
@@ -344,52 +392,55 @@ void OsThreadScheduler::wakeup_thread(uint32_t queue_addr) {
         }
     }
 
-    if (woke_higher) {
-        pick_next_locked(0u);
-        if (active_thread_addr_.load(std::memory_order_relaxed) != my_addr) {
-            wait_until_active_locked(lk, my_addr);
+    if (woke_higher && self) {
+        pick_next_locked(st, 0u);
+        if (st.active_thread_addr.load(std::memory_order_relaxed) != my_addr) {
+            wait_until_active_locked(st, lk, self);
         }
     }
 }
 
 void OsThreadScheduler::yield_thread() {
-    std::unique_lock<std::mutex> lk(mtx_);
-    const uint32_t my_addr = tls_thread_addr ? tls_thread_addr : active_thread_addr_.load(std::memory_order_relaxed);
-    auto it = threads_.find(my_addr);
-    if (it == threads_.end()) {
+    auto& st = *state_;
+    std::unique_lock<std::mutex> lk(st.mtx);
+    const uint32_t my_addr = tls_thread_addr ? tls_thread_addr : st.active_thread_addr.load(std::memory_order_relaxed);
+    auto it = st.threads.find(my_addr);
+    if (it == st.threads.end()) {
         return;
     }
-    it->second->state = State::Ready;
-    it->second->ready_seq = ++seq_counter_;
-    pick_next_locked(my_addr);
-    if (active_thread_addr_.load(std::memory_order_relaxed) != my_addr) {
-        wait_until_active_locked(lk, my_addr);
+    auto self = it->second;
+    self->state = State::Ready;
+    self->ready_seq = ++st.seq_counter;
+    pick_next_locked(st, my_addr);
+    if (st.active_thread_addr.load(std::memory_order_relaxed) != my_addr) {
+        wait_until_active_locked(st, lk, self);
     }
 }
 
 void OsThreadScheduler::yield_from_vblank() {
-    std::unique_lock<std::mutex> lk(mtx_);
-    const uint32_t my_addr = tls_thread_addr ? tls_thread_addr : active_thread_addr_.load(std::memory_order_relaxed);
-    auto it = threads_.find(my_addr);
-    if (it == threads_.end()) {
+    auto& st = *state_;
+    std::unique_lock<std::mutex> lk(st.mtx);
+    const uint32_t my_addr = tls_thread_addr ? tls_thread_addr : st.active_thread_addr.load(std::memory_order_relaxed);
+    auto it = st.threads.find(my_addr);
+    if (it == st.threads.end()) {
         return;
     }
 
     // Wake any thread sleeping on VI retrace queue (0x80624A68)
-    for (auto& [addr, gt] : threads_) {
+    for (auto& [addr, gt] : st.threads) {
         if (gt && gt->state == State::Sleeping && gt->sleep_queue == 0x80624A68u) {
             gt->sleep_queue = 0;
             gt->state = (gt->suspend_count > 0) ? State::Suspended : State::Ready;
-            gt->ready_seq = ++seq_counter_;
-            if (gt->state == State::Ready && mem_) {
-                mem_->write16(addr + 0x2C8u, kOsStateReady);
+            gt->ready_seq = ++st.seq_counter;
+            if (gt->state == State::Ready && st.mem) {
+                st.mem->write16(addr + 0x2C8u, kOsStateReady);
             }
         }
     }
 
     // Give ready background worker threads (e.g. loader thread prio 16..19) a slice on VBlank!
     bool any_other_ready = false;
-    for (auto& [addr, gt] : threads_) {
+    for (auto& [addr, gt] : st.threads) {
         if (addr != my_addr && gt && gt->state == State::Ready) {
             any_other_ready = true;
             break;
@@ -399,18 +450,20 @@ void OsThreadScheduler::yield_from_vblank() {
         return;
     }
 
-    it->second->state = State::Ready;
-    it->second->ready_seq = ++seq_counter_;
-    pick_next_locked(my_addr);
-    if (active_thread_addr_.load(std::memory_order_relaxed) != my_addr) {
-        wait_until_active_locked(lk, my_addr);
+    auto self = it->second;
+    self->state = State::Ready;
+    self->ready_seq = ++st.seq_counter;
+    pick_next_locked(st, my_addr);
+    if (st.active_thread_addr.load(std::memory_order_relaxed) != my_addr) {
+        wait_until_active_locked(st, lk, self);
     }
 }
 
 void OsThreadScheduler::dump_states() const {
-    std::lock_guard<std::mutex> lk(mtx_);
-    std::printf("[THREADS] active=0x%08X total=%zu:\n", active_thread_addr_.load(std::memory_order_relaxed), threads_.size());
-    for (const auto& [addr, gt] : threads_) {
+    const auto& st = *state_;
+    std::lock_guard<std::mutex> lk(st.mtx);
+    std::printf("[THREADS] active=0x%08X total=%zu:\n", st.active_thread_addr.load(std::memory_order_relaxed), st.threads.size());
+    for (const auto& [addr, gt] : st.threads) {
         if (!gt) continue;
         if (gt->func == 0x800B7524u || gt->func == 0x80146460u) continue; // skip 50 idle actor pool slots
         const char* sn = "UNK";
@@ -430,75 +483,89 @@ bool OsThreadScheduler::set_priority(uint32_t thread_addr, int32_t prio) {
     if (prio < 0 || prio > 31) {
         return false;
     }
-    std::unique_lock<std::mutex> lk(mtx_);
-    auto it = threads_.find(thread_addr);
-    if (it == threads_.end()) {
+    auto& st = *state_;
+    std::unique_lock<std::mutex> lk(st.mtx);
+    auto it = st.threads.find(thread_addr);
+    if (it == st.threads.end()) {
         return true;
     }
     it->second->priority = prio;
-    if (mem_) {
-        mem_->write32(thread_addr + 0x2D0u, static_cast<uint32_t>(prio));
-        mem_->write32(thread_addr + 0x2D4u, static_cast<uint32_t>(prio));
+    if (st.mem) {
+        st.mem->write32(thread_addr + 0x2D0u, static_cast<uint32_t>(prio));
+        st.mem->write32(thread_addr + 0x2D4u, static_cast<uint32_t>(prio));
     }
-    const uint32_t my_addr = tls_thread_addr ? tls_thread_addr : active_thread_addr_.load(std::memory_order_relaxed);
-    pick_next_locked(0u);
-    if (active_thread_addr_.load(std::memory_order_relaxed) != my_addr) {
-        wait_until_active_locked(lk, my_addr);
+    const uint32_t my_addr = tls_thread_addr ? tls_thread_addr : st.active_thread_addr.load(std::memory_order_relaxed);
+    auto self_it = st.threads.find(my_addr);
+    auto self = (self_it != st.threads.end()) ? self_it->second : nullptr;
+    pick_next_locked(st, 0u);
+    if (self && st.active_thread_addr.load(std::memory_order_relaxed) != my_addr) {
+        wait_until_active_locked(st, lk, self);
     }
     return true;
 }
 
 void OsThreadScheduler::exit_thread(uint32_t val) {
-    const uint32_t my_addr = tls_thread_addr ? tls_thread_addr : active_thread_addr_.load(std::memory_order_relaxed);
-    if (my_addr != main_thread_addr_) {
+    const auto& st = *state_;
+    const uint32_t my_addr = tls_thread_addr ? tls_thread_addr : st.active_thread_addr.load(std::memory_order_relaxed);
+    if (my_addr != st.main_thread_addr) {
         throw ThreadExitSignal{val};
     }
 }
 
 void OsThreadScheduler::cancel_thread(uint32_t thread_addr) {
-    std::unique_lock<std::mutex> lk(mtx_);
-    auto it = threads_.find(thread_addr);
-    if (it != threads_.end() && !it->second->is_main) {
-        it->second->state = State::Dead;
-        it->second->sleep_queue = 0;
-        if (mem_) mem_->write16(thread_addr + 0x2C8u, kOsStateMoribund);
-        wake_joiners_locked(thread_addr);
-        const uint32_t my_addr = tls_thread_addr ? tls_thread_addr : active_thread_addr_.load(std::memory_order_relaxed);
+    auto& st = *state_;
+    std::unique_lock<std::mutex> lk(st.mtx);
+    auto it = st.threads.find(thread_addr);
+    if (it != st.threads.end() && !it->second->is_main) {
+        const uint32_t my_addr = tls_thread_addr ? tls_thread_addr : st.active_thread_addr.load(std::memory_order_relaxed);
         if (thread_addr == my_addr) {
-            pick_next_locked(my_addr);
+            // Self-cancel: let worker_entry() perform the single atomic finalization & hand-off
+            // so two guest threads can never run concurrently.
             lk.unlock();
             throw ThreadExitSignal{0};
         }
-        cv_.notify_all();
+        it->second->cancelled = true;
+        it->second->state = State::Dead;
+        it->second->sleep_queue = 0;
+        if (st.mem) st.mem->write16(thread_addr + 0x2C8u, kOsStateMoribund);
+        wake_joiners_locked(st, thread_addr);
+        st.cv.notify_all();
     }
 }
 
 bool OsThreadScheduler::join_thread(uint32_t thread_addr, uint32_t* val_out) {
-    std::unique_lock<std::mutex> lk(mtx_);
-    auto it = threads_.find(thread_addr);
-    if (it == threads_.end()) {
+    auto& st = *state_;
+    std::unique_lock<std::mutex> lk(st.mtx);
+    const uint32_t my_addr = tls_thread_addr ? tls_thread_addr : st.active_thread_addr.load(std::memory_order_relaxed);
+    if (thread_addr == my_addr) {
+        return false;
+    }
+    auto it = st.threads.find(thread_addr);
+    if (it == st.threads.end()) {
         if (val_out) *val_out = 0;
         return true;
     }
-    while (it->second->state != State::Dead && !shutting_down_.load()) {
-        const uint32_t my_addr = tls_thread_addr ? tls_thread_addr : active_thread_addr_.load(std::memory_order_relaxed);
-        auto cur = threads_.find(my_addr);
-        if (cur != threads_.end()) {
-            cur->second->state = State::Sleeping;
-            cur->second->sleep_queue = thread_addr + 0x2F0u;
-            if (mem_) mem_->write16(my_addr + 0x2C8u, kOsStateWaiting);
-            pick_next_locked(my_addr);
-            wait_until_active_locked(lk, my_addr);
-        } else {
+    auto target = it->second;
+    while (target->state != State::Dead && !st.shutting_down.load(std::memory_order_acquire)) {
+        auto cur = st.threads.find(my_addr);
+        if (cur == st.threads.end()) {
             break;
         }
-        it = threads_.find(thread_addr);
-        if (it == threads_.end()) break;
+        auto self = cur->second;
+        self->state = State::Sleeping;
+        self->sleep_queue = thread_addr + 0x2F0u;
+        if (st.mem) st.mem->write16(my_addr + 0x2C8u, kOsStateWaiting);
+        pick_next_locked(st, my_addr);
+        if (st.active_thread_addr.load(std::memory_order_relaxed) == my_addr && target->state != State::Dead) {
+            // No other thread is runnable (e.g., target is permanently suspended); avoid infinite busy spin.
+            return false;
+        }
+        wait_until_active_locked(st, lk, self);
     }
-    if (val_out && it != threads_.end()) {
-        *val_out = it->second->exit_val;
+    if (val_out) {
+        *val_out = target->exit_val;
     }
-    return true;
+    return target->state == State::Dead;
 }
 
 } // namespace cr::hle

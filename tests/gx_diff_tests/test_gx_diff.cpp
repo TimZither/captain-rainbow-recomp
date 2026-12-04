@@ -397,6 +397,7 @@ std::vector<SceneSpec> build_scenes(cr::Memory& mem) {
         s.frame.draws.push_back(dc0);
 
         auto dc1 = make_dc(6u, 6u);
+        dc1.blend_enable = true;
         dc1.blend_subtract = true;
         dc1.num_tev_stages = 1u;
         dc1.tev_stages[0].color_env = cr::gx::kTevColorPassRas;
@@ -625,6 +626,153 @@ std::vector<SceneSpec> build_scenes(cr::Memory& mem) {
             // Middle must be cyan; bottom rows (sampled from EFB rows 480..511) must be orange
             return px_near(px, 320u, 240u, 26, 179, 230, 15) &&
                    px_near(px, 320u, 468u, 255, 102, 0, 15);
+        };
+        scenes.push_back(std::move(s));
+    }
+
+    // 11. CLAMP edge sampling at u=0, v=0 (regression test for 50% texel-1 bleed bug)
+    {
+        const uint32_t tex_va = 0x80206000u;
+        // 4x4 RGBA8 tile: col 0 = pure red, cols 1..3 = pure blue
+        for (uint32_t y = 0; y < 4u; ++y) {
+            for (uint32_t x = 0; x < 4u; ++x) {
+                const uint32_t i = y * 4u + x;
+                const uint8_t r = (x == 0u) ? 255u : 0u;
+                const uint8_t g = 0u;
+                const uint8_t b = (x == 0u) ? 0u : 255u;
+                mem.write8(tex_va + i * 2u + 0u, 255u);
+                mem.write8(tex_va + i * 2u + 1u, r);
+                mem.write8(tex_va + 32u + i * 2u + 0u, g);
+                mem.write8(tex_va + 32u + i * 2u + 1u, b);
+            }
+        }
+
+        SceneSpec s;
+        s.name = "clamp_edge_u0_v0";
+        s.frame = make_frame(frame_id++, 0.0f, 0.0f, 0.0f, 1.0f);
+        // Sample uv=(0,0) across the entire quad with CLAMP -> must be 100% pure red (255,0,0)
+        push_rect(s.frame.vertices, -0.8f, -0.8f, 0.8f, 0.8f, -0.5f, -0.5f, 1.0f, 1.0f, 1.0f, 1.0f, 0u, 0.0f, 0.0f);
+
+        auto dc = make_dc(0u, 6u);
+        dc.tex_bound[0] = true;
+        dc.tex_keys[0] = cr::gx::TextureKey{tex_va, 4u, 4u, 6u, 0u, 0u, 0u};
+        dc.tex_data_hash[0] = 0xA0000011u;
+        dc.tex_wrap_s[0] = 0u; // CLAMP
+        dc.tex_wrap_t[0] = 0u; // CLAMP
+        dc.num_tev_stages = 1u;
+        dc.tev_stages[0].color_env = cr::gx::kTevColorModTexRas;
+        dc.tev_stages[0].alpha_env = cr::gx::kTevAlphaModTexRas;
+        dc.tev_stages[0].tex_enable = true;
+        dc.tev_stages[0].tex_map = 0u;
+        dc.tev_stages[0].tex_coord = 0u;
+        s.frame.draws.push_back(dc);
+
+        s.sw_sanity = [](const std::vector<uint8_t>& px) {
+            return px_near(px, 320u, 240u, 255, 0, 0, 4);
+        };
+        scenes.push_back(std::move(s));
+    }
+
+    // 12. EFB pass-order binding: Draw 0 samples RAM tex at VA before GXCopyTex overwrites same VA for Draw 1
+    {
+        constexpr uint32_t kSharedVa = 0x80290000u;
+        // 4x4 solid magenta RAM texture at kSharedVa
+        write_solid_rgba8_4x4(mem, kSharedVa, 0xFFu, 0x00u, 0xCCu, 0xFFu);
+
+        SceneSpec s;
+        s.name = "efb_pre_copy_same_va";
+        s.min_psnr_db = 28.0;
+        s.max_mae = 5.0;
+        s.frame = make_frame(frame_id++, 0.1f, 0.5f, 0.1f, 1.0f);
+
+        // Pass 1 (before copy): Draw 0 samples RAM texture at kSharedVa (4x4) on left half
+        push_rect(s.frame.vertices, -0.9f, -0.7f, -0.1f, 0.7f, -0.5f, -0.5f, 1.0f, 1.0f, 1.0f, 1.0f, 0u);
+        auto dc0 = make_dc(0u, 6u);
+        dc0.tex_bound[0] = true;
+        dc0.tex_keys[0] = cr::gx::TextureKey{kSharedVa, 4u, 4u, 6u, 0u, 0u, 0u};
+        dc0.tex_data_hash[0] = 0xA0000012u;
+        dc0.num_tev_stages = 1u;
+        dc0.tev_stages[0].color_env = cr::gx::kTevColorModTexRas;
+        dc0.tev_stages[0].alpha_env = cr::gx::kTevAlphaModTexRas;
+        dc0.tev_stages[0].tex_enable = true;
+        dc0.tev_stages[0].tex_map = 0u;
+        dc0.tev_stages[0].tex_coord = 0u;
+        s.frame.draws.push_back(dc0);
+
+        // Copy EFB (left magenta + green bg) -> 4x4 texture at kSharedVa (NO clear after!)
+        cr::gx::EfbCopyOp op;
+        op.draw_end = 1u;
+        op.src_x = 0u;
+        op.src_y = 0u;
+        op.src_w = 320u;
+        op.src_h = 480u;
+        op.dst_va = kSharedVa;
+        op.dst_w = 4u;
+        op.dst_h = 4u;
+        op.copy_fmt = 6u;
+        op.is_depth_copy = false;
+        op.clear_after = false;
+        s.frame.efb_copies.push_back(op);
+
+        // Pass 2 (after copy): Draw 1 samples newly copied 4x4 EFB texture at kSharedVa on right half
+        push_rect(s.frame.vertices, 0.1f, -0.7f, 0.9f, 0.7f, -0.5f, -0.5f, 1.0f, 1.0f, 1.0f, 1.0f, 0u);
+        auto dc1 = make_dc(6u, 6u);
+        dc1.tex_bound[0] = true;
+        dc1.tex_keys[0] = cr::gx::TextureKey{kSharedVa, 4u, 4u, 6u, 0u, 0u, 0u};
+        dc1.tex_data_hash[0] = 0xA0000012u;
+        dc1.num_tev_stages = 1u;
+        dc1.tev_stages[0].color_env = cr::gx::kTevColorModTexRas;
+        dc1.tev_stages[0].alpha_env = cr::gx::kTevAlphaModTexRas;
+        dc1.tev_stages[0].tex_enable = true;
+        dc1.tev_stages[0].tex_map = 0u;
+        dc1.tev_stages[0].tex_coord = 0u;
+        s.frame.draws.push_back(dc1);
+
+        s.sw_sanity = [](const std::vector<uint8_t>& px) {
+            return px_near(px, 160u, 240u, 255, 0, 204, 10) &&  // left = original magenta RAM tex
+                   px_near(px, 480u, 240u, 255, 0, 204, 40);    // right = EFB copy of left half
+        };
+        scenes.push_back(std::move(s));
+    }
+
+    // 13. Clip-space near-w (w = 0.005) + perspective EXP fog
+    {
+        SceneSpec s;
+        s.name = "perspective_fog_and_near_w";
+        s.frame = make_frame(frame_id++, 0.05f, 0.05f, 0.1f, 1.0f);
+        // Quad with small positive w=0.005, z=-0.0025 (NDC z=-0.5 -> hw z=0.5, previously dropped by w>=0.01!)
+        const float w = 0.005f;
+        const float z = -0.0025f;
+        auto mk = [&](float ndc_x, float ndc_y) {
+            cr::gx::DrawVertex dv;
+            dv.x = ndc_x * w; dv.y = ndc_y * w; dv.z = z; dv.w = w;
+            dv.r = 1.0f; dv.g = 0.2f; dv.b = 0.1f; dv.a = 1.0f;
+            return dv;
+        };
+        const auto tl = mk(-0.7f,  0.7f);
+        const auto tr = mk( 0.7f,  0.7f);
+        const auto br = mk( 0.7f, -0.7f);
+        const auto bl = mk(-0.7f, -0.7f);
+        s.frame.vertices = {tl, tr, br, tl, br, bl};
+
+        auto dc = make_dc(0u, 6u);
+        dc.num_tev_stages = 1u;
+        dc.tev_stages[0].color_env = cr::gx::kTevColorPassRas;
+        dc.tev_stages[0].alpha_env = cr::gx::kTevAlphaPassRas;
+        dc.fog_type = 4u; // EXP
+        dc.fog_ortho = false;
+        dc.fog_a = 0.25f;
+        dc.fog_b_mag = 1.0f;
+        dc.fog_b_scale = 1.0f;
+        dc.fog_c = 0.35f; // ze = 0.25 / (1.0 - 0.5) = 0.5; t = 0.15; f = 1 - 2^(-1.2) ~= 0.565
+        dc.fog_color[0] = 0.2f;
+        dc.fog_color[1] = 0.8f;
+        dc.fog_color[2] = 0.9f;
+        s.frame.draws.push_back(dc);
+
+        s.sw_sanity = [](const std::vector<uint8_t>& px) {
+            // Blended red (1,0.2,0.1) toward cyan fog (0.2,0.8,0.9) by ~0.565 -> ~(140, 137, 141)
+            return px_near(px, 320u, 240u, 140, 137, 141, 20);
         };
         scenes.push_back(std::move(s));
     }

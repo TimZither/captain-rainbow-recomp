@@ -110,51 +110,87 @@ std::optional<uint32_t> detect_jump_table_addr(const DolImage& dol, uint32_t fun
     bool reg_hi[32] = {};
     bool reg_known[32] = {};
 
+    auto clear_reg = [&](uint32_t r) {
+        reg_hi[r] = false;
+        reg_known[r] = false;
+    };
+
     for (uint32_t pc = func_start; pc < lwzx_va; pc += 4u) {
         const auto w = dol.read32(pc);
         if (!w) {
             continue;
         }
         const PpcInsn insn{*w};
-        if (insn.op() == 15u && insn.rA() == 0u) {
+        const uint32_t op = insn.op();
+        if (op == 15u && insn.rA() == 0u) {
             // lis rD, imm
             reg_val[insn.rD()] = static_cast<uint32_t>(insn.uimm()) << 16u;
             reg_hi[insn.rD()] = true;
             reg_known[insn.rD()] = false;
-        } else if (insn.op() == 14u && insn.rA() != 0u && reg_hi[insn.rA()]) {
+        } else if (op == 14u && insn.rA() != 0u && reg_hi[insn.rA()]) {
             // addi rD, rA, simm
             const uint32_t v = reg_val[insn.rA()] + static_cast<uint32_t>(static_cast<int32_t>(insn.simm()));
             reg_val[insn.rD()] = v;
             reg_known[insn.rD()] = true;
             reg_hi[insn.rD()] = false;
-        } else if (insn.op() == 24u && reg_hi[insn.rS()]) {
+        } else if (op == 24u && reg_hi[insn.rS()]) {
             // ori rA, rS, uimm
             const uint32_t v = reg_val[insn.rS()] | insn.uimm();
             reg_val[insn.rA()] = v;
             reg_known[insn.rA()] = true;
             reg_hi[insn.rA()] = false;
-        } else if (insn.op() == 31u && insn.xo10() == 444u && insn.rS() == insn.rB()) {
+        } else if (op == 31u && insn.xo10() == 444u && insn.rS() == insn.rB()) {
             // mr rA, rS
             reg_val[insn.rA()] = reg_val[insn.rS()];
             reg_hi[insn.rA()] = reg_hi[insn.rS()];
             reg_known[insn.rA()] = reg_known[insn.rS()];
-        } else if (insn.op() == 14u && insn.rA() == 0u) {
-            // li rD, simm
-            reg_hi[insn.rD()] = false;
-            reg_known[insn.rD()] = false;
-        } else if (insn.op() == 32u || insn.op() == 34u || insn.op() == 40u || insn.op() == 42u) {
-            // lwz/lbz/lhz/lha clobber rD (unless rD is a callee-saved reg loaded only in epilogue)
-            if (insn.rD() < 14u) {
-                reg_hi[insn.rD()] = false;
-                reg_known[insn.rD()] = false;
+        } else if ((op == 18u && insn.lk()) || (op == 19u && insn.lk() && (insn.xo10() == 16u || insn.xo10() == 528u))) {
+            // Function call (bl / blrl / bctrl): volatile GPRs r0, r3..r12 are clobbered
+            clear_reg(0u);
+            for (uint32_t r = 3u; r <= 12u; ++r) {
+                clear_reg(r);
+            }
+        } else if (op == 7u || op == 8u || op == 12u || op == 13u || op == 14u || op == 15u ||
+                   op == 32u || op == 33u || op == 34u || op == 35u || op == 40u || op == 41u || op == 42u || op == 43u) {
+            // Arithmetic/load immediates clobber rD (preserve callee-saved regs only if restored in epilogue? safe to clear <14 or non-load)
+            if (op < 32u || insn.rD() < 14u) {
+                clear_reg(insn.rD());
+            }
+            if ((op == 33u || op == 35u || op == 41u || op == 43u) && insn.rA() != 0u) {
+                clear_reg(insn.rA());
+            }
+        } else if (op == 20u || op == 21u || op == 23u || (op >= 24u && op <= 29u)) {
+            // Rotate / shift / logical immediates write rA
+            clear_reg(insn.rA());
+        } else if (op == 31u) {
+            const uint32_t xo10 = insn.xo10();
+            const uint32_t xo9 = insn.xo9();
+            // Logical / shift X-form ops write rA
+            if (xo10 == 24u || xo10 == 26u || xo10 == 28u || xo10 == 60u || xo10 == 124u ||
+                xo10 == 284u || xo10 == 316u || xo10 == 412u || xo10 == 444u || xo10 == 476u ||
+                xo10 == 536u || xo10 == 792u || xo10 == 824u || xo10 == 922u || xo10 == 954u) {
+                clear_reg(insn.rA());
+            } else if (xo9 == 8u || xo9 == 10u || xo9 == 40u || xo9 == 104u || xo9 == 136u ||
+                       xo9 == 138u || xo9 == 200u || xo9 == 202u || xo9 == 232u || xo9 == 234u ||
+                       xo9 == 235u || xo9 == 266u || xo9 == 459u || xo9 == 491u ||
+                       xo10 == 11u || xo10 == 19u || xo10 == 20u || xo10 == 23u || xo10 == 55u ||
+                       xo10 == 75u || xo10 == 83u || xo10 == 87u || xo10 == 119u || xo10 == 279u ||
+                       xo10 == 311u || xo10 == 339u || xo10 == 343u || xo10 == 371u || xo10 == 375u) {
+                clear_reg(insn.rD());
             }
         }
     }
 
+    const auto* ts = dol.find_text_section(lwzx_va);
     for (uint32_t r : cand_regs) {
         if (r != 0u && reg_known[r] && dol.find_data_section(reg_val[r]) != nullptr) {
-            base_reg = static_cast<int>(r);
-            return reg_val[base_reg];
+            // Validate that the candidate table's first entry actually points into the same text section near this switch
+            const auto first_target = dol.read32(reg_val[r]);
+            if (ts && first_target && (*first_target & 3u) == 0u && ts->contains(*first_target) &&
+                *first_target >= func_start && *first_target <= lwzx_va + 0x10000u) {
+                base_reg = static_cast<int>(r);
+                return reg_val[base_reg];
+            }
         }
     }
     return std::nullopt;
@@ -292,6 +328,12 @@ AnalysisResult Analyzer::analyze(const DolImage& dol) const {
                                 break;
                             }
                             jump_table_data_words.insert(cur);
+                            // Mark switch case target span as interior so non-extabindex switches aren't split across blr
+                            const uint32_t lo = std::min(pc, *target) + 4u;
+                            const uint32_t hi = std::max(pc, *target);
+                            for (uint32_t a = lo; a <= hi; a += 4u) {
+                                interior_addrs.insert(a);
+                            }
                             cur += 4u;
                         }
                     }

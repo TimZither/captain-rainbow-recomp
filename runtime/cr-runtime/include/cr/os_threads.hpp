@@ -19,7 +19,7 @@ struct ThreadExitSignal {
 
 class OsThreadScheduler {
 public:
-    OsThreadScheduler() = default;
+    OsThreadScheduler();
     ~OsThreadScheduler();
     OsThreadScheduler(const OsThreadScheduler&) = delete;
     OsThreadScheduler& operator=(const OsThreadScheduler&) = delete;
@@ -47,9 +47,7 @@ public:
     void cancel_thread(uint32_t thread_addr);
     bool join_thread(uint32_t thread_addr, uint32_t* val_out);
 
-    [[nodiscard]] uint32_t current_thread_addr() const noexcept {
-        return active_thread_addr_.load(std::memory_order_acquire);
-    }
+    [[nodiscard]] uint32_t current_thread_addr() const noexcept;
 
 private:
     enum class State {
@@ -73,26 +71,33 @@ private:
         uint32_t exit_val = 0;
         bool is_main = false;
         bool host_started = false;
+        bool cancelled = false;
         uint64_t ready_seq = 0;
         std::thread host_thread;
     };
 
-    void worker_entry(GuestThread* gt);
-    void pick_next_locked(uint32_t exclude_addr);
-    void wait_until_active_locked(std::unique_lock<std::mutex>& lk, uint32_t my_addr);
-    void sync_current_thread_mem_locked();
-    void wake_joiners_locked(uint32_t thread_addr);
+    struct SchedulerState {
+        Memory* mem = nullptr;
+        uint32_t main_thread_addr = 0;
+        std::atomic<uint32_t> active_thread_addr{0};
+        uint64_t seq_counter = 0;
+        bool initialized = false;
+        std::atomic<bool> shutting_down{false};
 
-    Memory* mem_ = nullptr;
-    uint32_t main_thread_addr_ = 0;
-    std::atomic<uint32_t> active_thread_addr_{0};
-    uint64_t seq_counter_ = 0;
-    bool initialized_ = false;
-    std::atomic<bool> shutting_down_{false};
+        mutable std::mutex mtx;
+        std::condition_variable cv;
+        std::unordered_map<uint32_t, std::shared_ptr<GuestThread>> threads;
+    };
 
-    mutable std::mutex mtx_;
-    std::condition_variable cv_;
-    std::unordered_map<uint32_t, std::unique_ptr<GuestThread>> threads_;
+    static void worker_entry(std::shared_ptr<SchedulerState> state, std::shared_ptr<GuestThread> gt);
+    static void pick_next_locked(SchedulerState& st, uint32_t exclude_addr);
+    static void wait_until_active_locked(SchedulerState& st,
+                                         std::unique_lock<std::mutex>& lk,
+                                         const std::shared_ptr<GuestThread>& self);
+    static void sync_current_thread_mem_locked(SchedulerState& st);
+    static void wake_joiners_locked(SchedulerState& st, uint32_t thread_addr);
+
+    std::shared_ptr<SchedulerState> state_;
 };
 
 } // namespace cr::hle

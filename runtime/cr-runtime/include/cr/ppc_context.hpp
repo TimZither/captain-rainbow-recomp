@@ -38,6 +38,23 @@ struct PpcContext {
     uint32_t dma_u = 0;
     uint32_t dma_l = 0;
     uint64_t timebase = 0;
+    uint32_t reserve_addr = 0;
+    bool reserve_valid = false;
+
+    [[nodiscard]] static inline bool add_ov(uint32_t a, uint32_t b, uint32_t res) noexcept {
+        return (((a ^ res) & (b ^ res)) >> 31u) != 0u;
+    }
+
+    [[nodiscard]] static inline bool subf_ov(uint32_t a, uint32_t b, uint32_t res) noexcept {
+        // Overflow on (b - a) occurs when b and a have opposite signs and res sign differs from b
+        return (((b ^ a) & (b ^ res)) >> 31u) != 0u;
+    }
+
+    [[nodiscard]] static inline bool mullw_ov(uint32_t a, uint32_t b) noexcept {
+        const int64_t p = static_cast<int64_t>(static_cast<int32_t>(a)) *
+                          static_cast<int64_t>(static_cast<int32_t>(b));
+        return p < std::numeric_limits<int32_t>::min() || p > std::numeric_limits<int32_t>::max();
+    }
 
     [[nodiscard]] inline uint32_t cr_bit(uint32_t bit) const noexcept {
         return (cr >> (31u - (bit & 31u))) & 1u;
@@ -163,7 +180,9 @@ struct PpcContext {
             case 9: return ctr;
             case 26: return srr0;
             case 27: return srr1;
-            case 268: return static_cast<uint32_t>(timebase & 0xFFFFFFFFu);
+            case 268:
+                timebase += 64ull;
+                return static_cast<uint32_t>(timebase & 0xFFFFFFFFu);
             case 269: return static_cast<uint32_t>(timebase >> 32u);
             case 272: return sprg[0];
             case 273: return sprg[1];

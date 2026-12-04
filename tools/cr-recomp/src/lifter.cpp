@@ -301,9 +301,9 @@ bool Lifter::lift_instruction(uint32_t pc,
             break;
         }
 
-        case 7u: // mulli
-            out << "    ctx.r[" << i.rD() << "] = static_cast<uint32_t>(static_cast<int32_t>(ctx.r[" << i.rA()
-                << "]) * " << static_cast<int32_t>(i.simm()) << ");\n";
+        case 7u: // mulli (unsigned wraparound avoids C++ signed overflow UB)
+            out << "    ctx.r[" << i.rD() << "] = ctx.r[" << i.rA()
+                << "] * " << hex32(static_cast<uint32_t>(static_cast<int32_t>(i.simm()))) << ";\n";
             return true;
 
         case 8u: // subfic
@@ -554,6 +554,10 @@ bool Lifter::lift_instruction(uint32_t pc,
                 case 19u: // mfcr
                     out << "    ctx.r[" << i.rD() << "] = ctx.cr;\n";
                     return true;
+                case 20u: // lwarx
+                    out << "    { const uint32_t ea = " << ea_idx(i.rA(), i.rB())
+                        << "; ctx.r[" << i.rD() << "] = mem.read32(ea); ctx.reserve_addr = ea; ctx.reserve_valid = true; }\n";
+                    return true;
                 case 23u: // lwzx
                     out << "    ctx.r[" << i.rD() << "] = mem.read32(" << ea_idx(i.rA(), i.rB()) << ");\n";
                     return true;
@@ -613,6 +617,12 @@ bool Lifter::lift_instruction(uint32_t pc,
                 }
                 case 146u: // mtmsr
                     out << "    ctx.msr = ctx.r[" << i.rS() << "];\n";
+                    return true;
+                case 150u: // stwcx.
+                    out << "    { const uint32_t ea = " << ea_idx(i.rA(), i.rB())
+                        << "; const bool ok = ctx.reserve_valid && (ctx.reserve_addr == ea); "
+                        << "if (ok) { mem.write32(ea, ctx.r[" << i.rS() << "]); } "
+                        << "ctx.reserve_valid = false; ctx.set_cr_field(0u, (ok ? 2u : 0u) | ctx.xer_so_bit()); }\n";
                     return true;
                 case 151u: // stwx
                     out << "    mem.write32(" << ea_idx(i.rA(), i.rB()) << ", ctx.r[" << i.rS() << "]);\n";
@@ -787,81 +797,121 @@ bool Lifter::lift_instruction(uint32_t pc,
                     break;
             }
 
-            // XO-form 9-bit arithmetic opcodes (handles OE bit transparently)
+            // XO-form 9-bit arithmetic opcodes (handles OE and Rc bits)
             switch (xo9) {
                 case 8u: // subfc
-                    out << "    { const uint64_t s = static_cast<uint64_t>(~ctx.r[" << i.rA() << "]) + static_cast<uint64_t>(ctx.r["
-                        << i.rB() << "]) + 1ull; ctx.r[" << i.rD() << "] = static_cast<uint32_t>(s); ctx.set_ca((s >> 32u) != 0ull); }\n";
+                    out << "    { const uint32_t a = ctx.r[" << i.rA() << "]; const uint32_t b = ctx.r[" << i.rB()
+                        << "]; const uint64_t s = static_cast<uint64_t>(~a) + static_cast<uint64_t>(b) + 1ull; "
+                        << "const uint32_t r = static_cast<uint32_t>(s); ctx.r[" << i.rD()
+                        << "] = r; ctx.set_ca((s >> 32u) != 0ull);";
+                    if (i.oe()) out << " ctx.set_ov(cr::PpcContext::subf_ov(a, b, r));";
+                    out << " }\n";
                     emit_cr0_if(out, i.rD(), i.rc());
                     return true;
                 case 10u: // addc
-                    out << "    { const uint64_t s = static_cast<uint64_t>(ctx.r[" << i.rA() << "]) + static_cast<uint64_t>(ctx.r["
-                        << i.rB() << "]); ctx.r[" << i.rD() << "] = static_cast<uint32_t>(s); ctx.set_ca((s >> 32u) != 0ull); }\n";
+                    out << "    { const uint32_t a = ctx.r[" << i.rA() << "]; const uint32_t b = ctx.r[" << i.rB()
+                        << "]; const uint64_t s = static_cast<uint64_t>(a) + static_cast<uint64_t>(b); "
+                        << "const uint32_t r = static_cast<uint32_t>(s); ctx.r[" << i.rD()
+                        << "] = r; ctx.set_ca((s >> 32u) != 0ull);";
+                    if (i.oe()) out << " ctx.set_ov(cr::PpcContext::add_ov(a, b, r));";
+                    out << " }\n";
                     emit_cr0_if(out, i.rD(), i.rc());
                     return true;
                 case 40u: // subf
-                    out << "    ctx.r[" << i.rD() << "] = ctx.r[" << i.rB() << "] - ctx.r[" << i.rA() << "];\n";
+                    out << "    { const uint32_t a = ctx.r[" << i.rA() << "]; const uint32_t b = ctx.r[" << i.rB()
+                        << "]; const uint32_t r = b - a; ctx.r[" << i.rD() << "] = r;";
+                    if (i.oe()) out << " ctx.set_ov(cr::PpcContext::subf_ov(a, b, r));";
+                    out << " }\n";
                     emit_cr0_if(out, i.rD(), i.rc());
                     return true;
-                case 104u: // neg
-                    out << "    ctx.r[" << i.rD() << "] = static_cast<uint32_t>(-static_cast<int32_t>(ctx.r[" << i.rA() << "]));\n";
+                case 104u: // neg (unsigned wraparound avoids INT32_MIN signed overflow UB)
+                    out << "    { const uint32_t a = ctx.r[" << i.rA() << "]; ctx.r[" << i.rD() << "] = 0u - a;";
+                    if (i.oe()) out << " ctx.set_ov(a == 0x80000000u);";
+                    out << " }\n";
                     emit_cr0_if(out, i.rD(), i.rc());
                     return true;
                 case 136u: // subfe
-                    out << "    { const uint64_t s = static_cast<uint64_t>(~ctx.r[" << i.rA() << "]) + static_cast<uint64_t>(ctx.r["
-                        << i.rB() << "]) + static_cast<uint64_t>(ctx.ca()); ctx.r[" << i.rD()
-                        << "] = static_cast<uint32_t>(s); ctx.set_ca((s >> 32u) != 0ull); }\n";
+                    out << "    { const uint32_t a = ctx.r[" << i.rA() << "]; const uint32_t b = ctx.r[" << i.rB()
+                        << "]; const uint64_t s = static_cast<uint64_t>(~a) + static_cast<uint64_t>(b) + static_cast<uint64_t>(ctx.ca()); "
+                        << "const uint32_t r = static_cast<uint32_t>(s); ctx.r[" << i.rD()
+                        << "] = r; ctx.set_ca((s >> 32u) != 0ull);";
+                    if (i.oe()) out << " ctx.set_ov(cr::PpcContext::add_ov(~a, b, r));";
+                    out << " }\n";
                     emit_cr0_if(out, i.rD(), i.rc());
                     return true;
                 case 138u: // adde
-                    out << "    { const uint64_t s = static_cast<uint64_t>(ctx.r[" << i.rA() << "]) + static_cast<uint64_t>(ctx.r["
-                        << i.rB() << "]) + static_cast<uint64_t>(ctx.ca()); ctx.r[" << i.rD()
-                        << "] = static_cast<uint32_t>(s); ctx.set_ca((s >> 32u) != 0ull); }\n";
+                    out << "    { const uint32_t a = ctx.r[" << i.rA() << "]; const uint32_t b = ctx.r[" << i.rB()
+                        << "]; const uint64_t s = static_cast<uint64_t>(a) + static_cast<uint64_t>(b) + static_cast<uint64_t>(ctx.ca()); "
+                        << "const uint32_t r = static_cast<uint32_t>(s); ctx.r[" << i.rD()
+                        << "] = r; ctx.set_ca((s >> 32u) != 0ull);";
+                    if (i.oe()) out << " ctx.set_ov(cr::PpcContext::add_ov(a, b, r));";
+                    out << " }\n";
                     emit_cr0_if(out, i.rD(), i.rc());
                     return true;
                 case 200u: // subfze
-                    out << "    { const uint64_t s = static_cast<uint64_t>(~ctx.r[" << i.rA()
-                        << "]) + static_cast<uint64_t>(ctx.ca()); ctx.r[" << i.rD()
-                        << "] = static_cast<uint32_t>(s); ctx.set_ca((s >> 32u) != 0ull); }\n";
+                    out << "    { const uint32_t a = ctx.r[" << i.rA()
+                        << "]; const uint64_t s = static_cast<uint64_t>(~a) + static_cast<uint64_t>(ctx.ca()); "
+                        << "const uint32_t r = static_cast<uint32_t>(s); ctx.r[" << i.rD()
+                        << "] = r; ctx.set_ca((s >> 32u) != 0ull);";
+                    if (i.oe()) out << " ctx.set_ov(cr::PpcContext::add_ov(~a, 0u, r));";
+                    out << " }\n";
                     emit_cr0_if(out, i.rD(), i.rc());
                     return true;
                 case 202u: // addze
-                    out << "    { const uint64_t s = static_cast<uint64_t>(ctx.r[" << i.rA()
-                        << "]) + static_cast<uint64_t>(ctx.ca()); ctx.r[" << i.rD()
-                        << "] = static_cast<uint32_t>(s); ctx.set_ca((s >> 32u) != 0ull); }\n";
+                    out << "    { const uint32_t a = ctx.r[" << i.rA()
+                        << "]; const uint64_t s = static_cast<uint64_t>(a) + static_cast<uint64_t>(ctx.ca()); "
+                        << "const uint32_t r = static_cast<uint32_t>(s); ctx.r[" << i.rD()
+                        << "] = r; ctx.set_ca((s >> 32u) != 0ull);";
+                    if (i.oe()) out << " ctx.set_ov(cr::PpcContext::add_ov(a, 0u, r));";
+                    out << " }\n";
                     emit_cr0_if(out, i.rD(), i.rc());
                     return true;
                 case 232u: // subfme
-                    out << "    { const uint64_t s = static_cast<uint64_t>(~ctx.r[" << i.rA()
-                        << "]) + 0xFFFFFFFFull + static_cast<uint64_t>(ctx.ca()); ctx.r[" << i.rD()
-                        << "] = static_cast<uint32_t>(s); ctx.set_ca((s >> 32u) != 0ull); }\n";
+                    out << "    { const uint32_t a = ctx.r[" << i.rA()
+                        << "]; const uint64_t s = static_cast<uint64_t>(~a) + 0xFFFFFFFFull + static_cast<uint64_t>(ctx.ca()); "
+                        << "const uint32_t r = static_cast<uint32_t>(s); ctx.r[" << i.rD()
+                        << "] = r; ctx.set_ca((s >> 32u) != 0ull);";
+                    if (i.oe()) out << " ctx.set_ov(cr::PpcContext::add_ov(~a, 0xFFFFFFFFu, r));";
+                    out << " }\n";
                     emit_cr0_if(out, i.rD(), i.rc());
                     return true;
                 case 234u: // addme
-                    out << "    { const uint64_t s = static_cast<uint64_t>(ctx.r[" << i.rA()
-                        << "]) + 0xFFFFFFFFull + static_cast<uint64_t>(ctx.ca()); ctx.r[" << i.rD()
-                        << "] = static_cast<uint32_t>(s); ctx.set_ca((s >> 32u) != 0ull); }\n";
+                    out << "    { const uint32_t a = ctx.r[" << i.rA()
+                        << "]; const uint64_t s = static_cast<uint64_t>(a) + 0xFFFFFFFFull + static_cast<uint64_t>(ctx.ca()); "
+                        << "const uint32_t r = static_cast<uint32_t>(s); ctx.r[" << i.rD()
+                        << "] = r; ctx.set_ca((s >> 32u) != 0ull);";
+                    if (i.oe()) out << " ctx.set_ov(cr::PpcContext::add_ov(a, 0xFFFFFFFFu, r));";
+                    out << " }\n";
                     emit_cr0_if(out, i.rD(), i.rc());
                     return true;
-                case 235u: // mullw
-                    out << "    ctx.r[" << i.rD() << "] = static_cast<uint32_t>(static_cast<int32_t>(ctx.r[" << i.rA()
-                        << "]) * static_cast<int32_t>(ctx.r[" << i.rB() << "]));\n";
+                case 235u: // mullw (unsigned wraparound avoids signed overflow UB)
+                    out << "    { const uint32_t a = ctx.r[" << i.rA() << "]; const uint32_t b = ctx.r[" << i.rB()
+                        << "]; ctx.r[" << i.rD() << "] = a * b;";
+                    if (i.oe()) out << " ctx.set_ov(cr::PpcContext::mullw_ov(a, b));";
+                    out << " }\n";
                     emit_cr0_if(out, i.rD(), i.rc());
                     return true;
                 case 266u: // add
-                    out << "    ctx.r[" << i.rD() << "] = ctx.r[" << i.rA() << "] + ctx.r[" << i.rB() << "];\n";
+                    out << "    { const uint32_t a = ctx.r[" << i.rA() << "]; const uint32_t b = ctx.r[" << i.rB()
+                        << "]; const uint32_t r = a + b; ctx.r[" << i.rD() << "] = r;";
+                    if (i.oe()) out << " ctx.set_ov(cr::PpcContext::add_ov(a, b, r));";
+                    out << " }\n";
                     emit_cr0_if(out, i.rD(), i.rc());
                     return true;
                 case 459u: // divwu
-                    out << "    { const uint32_t b = ctx.r[" << i.rB() << "]; ctx.r[" << i.rD()
-                        << "] = (b != 0u) ? (ctx.r[" << i.rA() << "] / b) : 0u; }\n";
+                    out << "    { const uint32_t b = ctx.r[" << i.rB() << "]; const bool ov = (b == 0u); ctx.r[" << i.rD()
+                        << "] = (!ov) ? (ctx.r[" << i.rA() << "] / b) : 0u;";
+                    if (i.oe()) out << " ctx.set_ov(ov);";
+                    out << " }\n";
                     emit_cr0_if(out, i.rD(), i.rc());
                     return true;
                 case 491u: // divw
                     out << "    { const int32_t a = static_cast<int32_t>(ctx.r[" << i.rA()
                         << "]); const int32_t b = static_cast<int32_t>(ctx.r[" << i.rB()
-                        << "]); ctx.r[" << i.rD()
-                        << "] = (b != 0 && !(a == INT32_MIN && b == -1)) ? static_cast<uint32_t>(a / b) : 0u; }\n";
+                        << "]); const bool ov = (b == 0 || (a == INT32_MIN && b == -1)); ctx.r[" << i.rD()
+                        << "] = (!ov) ? static_cast<uint32_t>(a / b) : 0u;";
+                    if (i.oe()) out << " ctx.set_ov(ov);";
+                    out << " }\n";
                     emit_cr0_if(out, i.rD(), i.rc());
                     return true;
                 default:
@@ -1186,9 +1236,11 @@ void Lifter::emit_function(const DolImage& dol,
     out << "    if (auto hle = cr::DispatchTable::global().lookup_hle(" << hex32(fn.start)
         << ")) [[unlikely]] { hle(ctx, mem); return; }\n";
 
+    bool pending_label = false;
     for (uint32_t pc = fn.start; pc < fn.end; pc += 4u) {
         if (fn.local_labels.count(pc)) {
             out << label_name(pc) << ":\n";
+            pending_label = true;
         }
         const auto w = dol.read32(pc);
         if (!w || *w == 0u) {
@@ -1198,6 +1250,9 @@ void Lifter::emit_function(const DolImage& dol,
             out << "    // " << hex32(pc) << ": " << hex32(*w) << "\n";
         }
         lift_instruction(pc, *w, fn, analysis, out, stats);
+        if (*w != 0x60000000u) { // canonical NOP emits no statement
+            pending_label = false;
+        }
     }
 
     // Handle fallthrough into the next adjacent function if the last instruction wasn't an unconditional branch/return
@@ -1214,10 +1269,14 @@ void Lifter::emit_function(const DolImage& dol,
             }
             if (!ends_unconditionally) {
                 out << "    " << analysis.functions[next_it->second].name << "(ctx, mem);\n";
+                pending_label = false;
             }
         }
     }
 
+    if (pending_label) {
+        out << "    ;\n";
+    }
     out << "}\n\n";
 }
 

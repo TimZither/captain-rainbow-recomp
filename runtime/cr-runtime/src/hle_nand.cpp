@@ -122,8 +122,39 @@ void hle_nand_get_home_dir(PpcContext& ctx, Memory& mem) {
 void hle_nand_change_dir(PpcContext& ctx, Memory& mem) {
     auto& st = nand_state();
     std::lock_guard<std::mutex> lk(st.mtx);
-    const std::string path = read_guest_cstring(mem, ctx.r[3]);
-    st.cwd = path.empty() ? kWiiHomeDir : path;
+    const std::string raw = read_guest_cstring(mem, ctx.r[3]);
+    if (raw.empty()) {
+        ctx.r[3] = static_cast<uint32_t>(kNandResultInvalid);
+        return;
+    }
+    std::string combined = (raw.front() == '/') ? raw : (st.cwd + "/" + raw);
+    const size_t home_len = std::strlen(kWiiHomeDir);
+    if (combined.rfind(kWiiHomeDir, 0) == 0 &&
+        (combined.size() == home_len || combined[home_len] == '/')) {
+        combined = combined.substr(home_len);
+    }
+    std::vector<std::string> parts;
+    for (const auto& part : fs::path(combined)) {
+        const std::string s = part.string();
+        if (s.empty() || s == "/" || s == ".") {
+            continue;
+        }
+        if (s == "..") {
+            if (parts.empty()) {
+                ctx.r[3] = static_cast<uint32_t>(kNandResultInvalid);
+                return;
+            }
+            parts.pop_back();
+            continue;
+        }
+        parts.push_back(s);
+    }
+    std::string normalized = kWiiHomeDir;
+    for (const auto& p : parts) {
+        normalized += "/";
+        normalized += p;
+    }
+    st.cwd = std::move(normalized);
     ctx.r[3] = static_cast<uint32_t>(kNandResultOk);
 }
 
@@ -200,7 +231,7 @@ void hle_nand_safe_open(PpcContext& ctx, Memory& mem) {
     const std::string path = read_guest_cstring(mem, ctx.r[3]);
     const uint32_t info_ptr = ctx.r[4];
     const uint8_t acc = static_cast<uint8_t>(ctx.r[5] & 0xFFu);
-    if (info_ptr == 0u || (acc != 1u && acc != 2u && acc != 3u)) {
+    if (info_ptr == 0u || !mem.translate_range(info_ptr, 0x8Cu) || (acc != 1u && acc != 2u && acc != 3u)) {
         ctx.r[3] = static_cast<uint32_t>(kNandResultInvalid);
         return;
     }
@@ -233,8 +264,8 @@ void hle_nand_safe_open(PpcContext& ctx, Memory& mem) {
             ctx.r[3] = static_cast<uint32_t>(kNandResultAccess);
             return;
         }
-        const std::ios::openmode om = std::ios::binary | std::ios::in | std::ios::out |
-                                      ((acc == 2u) ? std::ios::trunc : std::ios::openmode{});
+        // Wii NANDSafeOpen(NAND_ACCESS_WRITE) opens at offset 0 for in-place overwrite without truncating
+        const std::ios::openmode om = std::ios::binary | std::ios::in | std::ios::out;
         f->stream.open(f->active_path, om);
         if (!f->stream.is_open()) {
             fs::remove(f->active_path, ec);
@@ -296,9 +327,7 @@ void hle_nand_read(PpcContext& ctx, Memory& mem) {
             total_read += got;
         }
         if (got < want) {
-            if (file.stream.eof()) {
-                file.stream.clear();
-            }
+            file.stream.clear();
             break;
         }
     }
@@ -387,8 +416,12 @@ void close_nand_file(PpcContext& ctx, Memory& mem, bool commit) {
     }
     const int32_t fd = static_cast<int32_t>(mem.read32(info_ptr));
     auto it = st.files.find(fd);
+    if (it == st.files.end()) {
+        ctx.r[3] = static_cast<uint32_t>(kNandResultInvalid);
+        return;
+    }
     int32_t res = kNandResultOk;
-    if (it != st.files.end()) {
+    {
         OpenNandFile& file = *it->second;
         file.stream.flush();
         file.stream.close();

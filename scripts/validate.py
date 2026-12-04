@@ -120,6 +120,11 @@ def stage_build(args: argparse.Namespace, build_dir: Path) -> StageResult:
             f"-DCMAKE_BUILD_TYPE={args.build_type}",
             "-DCR_BUILD_TESTS=ON",
         ]
+        if args.sanitizers and os.name != "nt":
+            cmake_cmd.extend([
+                "-DCMAKE_CXX_FLAGS=-fsanitize=address,undefined -fno-omit-frame-pointer",
+                "-DCMAKE_EXE_LINKER_FLAGS=-fsanitize=address,undefined",
+            ])
         if args.generator:
             cmake_cmd.extend(["-G", args.generator])
         cached_sdl = REPO_ROOT / "build" / "_deps" / "sdl3-src"
@@ -304,7 +309,11 @@ def stage_unit(args: argparse.Namespace, build_dir: Path) -> StageResult:
     cmd = ["ctest", "--test-dir", str(build_dir), "-R", "^ppc_tests$", "--output-on-failure", "--verbose"]
     if os.name == "nt":
         cmd.extend(["-C", args.build_type])
-    r = run_cmd(cmd, timeout=180)
+    env = os.environ.copy()
+    if args.sanitizers and os.name != "nt":
+        env.setdefault("ASAN_OPTIONS", "detect_leaks=0:halt_on_error=1")
+        env.setdefault("UBSAN_OPTIONS", "print_stacktrace=1:halt_on_error=1")
+    r = run_cmd(cmd, timeout=180, env=env)
     gpu_line = ""
     for line in r.stdout.splitlines():
         if "driver=" in line:
@@ -338,7 +347,11 @@ def stage_gx_diff(args: argparse.Namespace, build_dir: Path, report_dir: Path) -
     if args.gx_max_mae is not None:
         cmd.extend(["--max-mae", str(args.gx_max_mae)])
 
-    r = run_cmd(cmd, timeout=180)
+    env = os.environ.copy()
+    if args.sanitizers and os.name != "nt":
+        env.setdefault("ASAN_OPTIONS", "detect_leaks=0:halt_on_error=1")
+        env.setdefault("UBSAN_OPTIONS", "print_stacktrace=1:halt_on_error=1")
+    r = run_cmd(cmd, timeout=180, env=env)
     details: Dict[str, Any] = {"returncode": r.returncode}
     if json_path.is_file():
         data = json.loads(json_path.read_text(encoding="utf-8"))
@@ -767,6 +780,7 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--report-dir", default=None, help="Directory for report.json, report.md, and diff PPMs")
     p.add_argument("--stages", default="all", help="Comma-separated stages or 'all': " + ",".join(ALL_STAGES))
     p.add_argument("--build-type", default="Release", help="CMake build type (default: Release)")
+    p.add_argument("--sanitizers", action="store_true", help="Enable ASan+UBSan on C++ targets (GCC/Clang)")
     p.add_argument("--generator", default=None, help="Optional CMake generator override (e.g. Ninja)")
     p.add_argument("--jobs", type=int, default=min(os.cpu_count() or 4, 8), help="Parallel build jobs")
     p.add_argument("--skip-configure", action="store_true", help="Reuse existing CMakeCache in --build-dir")

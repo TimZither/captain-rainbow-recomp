@@ -113,13 +113,14 @@ void AudioEngine::mix_ax_to_guest_dma(Memory& mem, uint32_t dma_va, uint32_t dma
 
     std::array<int32_t, kSamplesPerTick> mix_l{};
     std::array<int32_t, kSamplesPerTick> mix_r{};
-    uint32_t active = 0u;
+    uint32_t peak_active = 0u;
 
     for (uint32_t frame_off = 0u; frame_off < total_frames; frame_off += kSamplesPerTick) {
         const uint32_t frames = std::min<uint32_t>(total_frames - frame_off, kSamplesPerTick);
+        const bool apply_ramp = (frame_off == 0u);
         mix_l.fill(0);
         mix_r.fill(0);
-        active = 0u;
+        uint32_t active = 0u;
 
         if (valid_pbs) {
             for (uint32_t v = 0; v < max_voices; ++v) {
@@ -132,12 +133,12 @@ void AudioEngine::mix_ax_to_guest_dma(Memory& mem, uint32_t dma_va, uint32_t dma
 
                 // Volume mix gains & per-sample deltas (Wii AXPB: mix @ +0x14, ve @ +0x6A; 0x8000 = 1.0)
                 int32_t v_l = std::clamp<int32_t>(static_cast<int32_t>(mem.read16(pb + 0x14u)), 0, 0x8000);
-                const int32_t v_dl = static_cast<int16_t>(mem.read16(pb + 0x16u));
+                const int32_t v_dl = apply_ramp ? static_cast<int16_t>(mem.read16(pb + 0x16u)) : 0;
                 int32_t v_r = std::clamp<int32_t>(static_cast<int32_t>(mem.read16(pb + 0x18u)), 0, 0x8000);
-                const int32_t v_dr = static_cast<int16_t>(mem.read16(pb + 0x1Au));
+                const int32_t v_dr = apply_ramp ? static_cast<int16_t>(mem.read16(pb + 0x1Au)) : 0;
 
-                int32_t ve_cur = std::clamp<int32_t>(static_cast<int32_t>(mem.read16(pb + 0x6Au)), 0, 0x7FFF);
-                const int32_t ve_delta = static_cast<int16_t>(mem.read16(pb + 0x6Cu));
+                int32_t ve_cur = std::clamp<int32_t>(static_cast<int32_t>(mem.read16(pb + 0x6Au)), 0, 0x8000);
+                const int32_t ve_delta = apply_ramp ? static_cast<int16_t>(mem.read16(pb + 0x6Cu)) : 0;
 
                 // Address block @ +0x6E (verified from __AXSyncPBs at 0x8026F4E0)
                 const uint16_t loop_flag = mem.read16(pb + 0x6Eu);
@@ -162,22 +163,46 @@ void AudioEngine::mix_ax_to_guest_dma(Memory& mem, uint32_t dma_va, uint32_t dma
                 uint32_t frac = mem.read16(pb + 0xAAu);
                 int16_t prev_sample = static_cast<int16_t>(mem.read16(pb + 0xACu));
                 int16_t cur_sample = static_cast<int16_t>(mem.read16(pb + 0xAEu));
-                // Clamp step to <= 16x speed so corrupt ratios cannot overflow or stall
-                const uint32_t step = (ratio == 0u) ? 0x10000u : std::min<uint32_t>(ratio, 16u << 16u);
+                // Clamp step to <= 16x speed; ratio == 0 pauses playback cleanly
+                const uint32_t step = std::min<uint32_t>(ratio, 16u << 16u);
 
                 bool stopped = false;
+                bool end_reached = false;
 
                 for (uint32_t s = 0; s < frames; ++s) {
                     const uint64_t next_frac = static_cast<uint64_t>(frac) + step;
                     uint32_t adv = static_cast<uint32_t>(next_frac >> 16u);
                     frac = static_cast<uint32_t>(next_frac & 0xFFFFu);
 
+                    bool stop_after_mix = false;
                     while (adv > 0u && !stopped) {
                         prev_sample = cur_sample;
+                        if (end_reached) {
+                            // Drain the final decoded sample (now in prev_sample), then stop after mixing
+                            cur_sample = 0;
+                            stop_after_mix = true;
+                            break;
+                        }
                         if (format == 0u) { // 4-bit DSP-ADPCM (addresses are in nibbles, end_addr inclusive)
-                            if ((cur_addr & 15u) == 0u) {
-                                pred_scale = mem.read8(phys_to_va(cur_addr >> 1u));
-                                cur_addr += 2u;
+                            const uint32_t nib_in_frame = cur_addr & 15u;
+                            if (nib_in_frame < 2u) {
+                                pred_scale = mem.read8(phys_to_va((cur_addr & ~15u) >> 1u));
+                                const uint32_t skip = 2u - nib_in_frame;
+                                if (cur_addr + skip > end_addr) {
+                                    if (loop_flag != 0u && loop_addr <= end_addr) {
+                                        cur_addr = loop_addr;
+                                        if ((loop_addr & 15u) >= 2u) {
+                                            pred_scale = mem.read16(pb + 0xB4u);
+                                        }
+                                        yn1 = static_cast<int16_t>(mem.read16(pb + 0xB6u));
+                                        yn2 = static_cast<int16_t>(mem.read16(pb + 0xB8u));
+                                        continue;
+                                    }
+                                    cur_sample = 0;
+                                    stop_after_mix = true;
+                                    break;
+                                }
+                                cur_addr += skip;
                             }
                             cur_sample = decode_adpcm_nibble(mem, cur_addr, coefs, pred_scale, yn1, yn2);
                         } else if (format == 10u) { // PCM16 (addresses in 16-bit samples, end_addr inclusive)
@@ -193,15 +218,14 @@ void AudioEngine::mix_ax_to_guest_dma(Memory& mem, uint32_t dma_va, uint32_t dma
                             if (loop_flag != 0u && loop_addr <= end_addr) {
                                 cur_addr = loop_addr;
                                 if (format == 0u) {
-                                    if ((loop_addr & 15u) != 0u) {
+                                    if ((loop_addr & 15u) >= 2u) {
                                         pred_scale = mem.read16(pb + 0xB4u);
                                     }
                                     yn1 = static_cast<int16_t>(mem.read16(pb + 0xB6u));
                                     yn2 = static_cast<int16_t>(mem.read16(pb + 0xB8u));
                                 }
                             } else {
-                                stopped = true;
-                                break;
+                                end_reached = true;
                             }
                         } else {
                             ++cur_addr;
@@ -220,7 +244,11 @@ void AudioEngine::mix_ax_to_guest_dma(Memory& mem, uint32_t dma_va, uint32_t dma
                         mix_r[s] += static_cast<int32_t>((interp * g_r) >> 15);
                     }
 
-                    ve_cur = std::clamp(ve_cur + ve_delta, 0, 0x7FFF);
+                    if (stop_after_mix) {
+                        stopped = true;
+                    }
+
+                    ve_cur = std::clamp(ve_cur + ve_delta, 0, 0x8000);
                     v_l = std::clamp(v_l + v_dl, 0, 0x8000);
                     v_r = std::clamp(v_r + v_dr, 0, 0x8000);
                 }
@@ -241,6 +269,9 @@ void AudioEngine::mix_ax_to_guest_dma(Memory& mem, uint32_t dma_va, uint32_t dma
                 }
             }
         }
+        if (active > peak_active) {
+            peak_active = active;
+        }
 
         // Write big-endian S16 stereo samples into guest AI DMA buffer
         const uint32_t out_va = dma_va + frame_off * 4u;
@@ -250,7 +281,7 @@ void AudioEngine::mix_ax_to_guest_dma(Memory& mem, uint32_t dma_va, uint32_t dma
         }
     }
 
-    last_active_voices_ = active;
+    last_active_voices_ = peak_active;
     ++total_frames_;
 }
 
@@ -258,7 +289,7 @@ void AudioEngine::submit_guest_dma(const Memory& mem, uint32_t dma_va, uint32_t 
     if (!initialized_ || headless_ || !stream_) {
         return;
     }
-    const uint32_t total_samples = dma_bytes / 2u;
+    const uint32_t total_samples = (dma_bytes / 4u) * 2u;
     if (total_samples == 0u || !mem.translate_range(dma_va, static_cast<size_t>(total_samples) * 2u)) {
         return;
     }

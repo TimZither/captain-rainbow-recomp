@@ -75,6 +75,26 @@ def _ps_add(frd: int, fra: int, frb: int) -> int:
     return (4 << 26) | (frd << 21) | (fra << 16) | (frb << 11) | (21 << 1)
 
 
+def _neg(rd: int, ra: int, oe: int = 0) -> int:
+    return (31 << 26) | (rd << 21) | (ra << 16) | ((oe & 1) << 10) | (104 << 1)
+
+
+def _mullw(rd: int, ra: int, rb: int) -> int:
+    return (31 << 26) | (rd << 21) | (ra << 16) | (rb << 11) | (235 << 1)
+
+
+def _lwarx(rd: int, ra: int, rb: int) -> int:
+    return (31 << 26) | (rd << 21) | (ra << 16) | (rb << 11) | (20 << 1)
+
+
+def _stwcx(rs: int, ra: int, rb: int) -> int:
+    return (31 << 26) | (rs << 21) | (ra << 16) | (rb << 11) | (150 << 1) | 1
+
+
+def _mftb(rd: int) -> int:
+    return (31 << 26) | (rd << 21) | (12 << 16) | (8 << 11) | (371 << 1)
+
+
 def build_synthetic_dol() -> bytes:
     """Build a valid DOL with two functions at 0x80004000 and 0x80004040.
 
@@ -111,6 +131,12 @@ def build_synthetic_dol() -> bytes:
         _psq_l(2, 4, 8, 0, 0),
         _ps_add(3, 1, 2),
         _psq_st(3, 4, 24, 0, 0),
+        # Exercise UB-free neg(INT32_MIN), overflowing mullw, atomic lwarx/stwcx., and monotonic mftb:
+        _lwarx(7, 0, 4),        # reserve [r4+0]
+        _neg(8, 8, 1),          # r8 = 0 - 0x80000000 = 0x80000000 (sets XER OV+SO, zero UB)
+        _mullw(9, 9, 9),        # r9 = 0x10000 * 0x10000 = 0 (unsigned wrap, zero UB)
+        _stwcx(3, 0, 4),        # store to reserved [r4+0] -> succeeds, CR0[EQ]=1
+        _mftb(11),              # monotonic timebase > 0
         _lwz(3, 4, 16),
         _mtlr(10),
         _blr(),
@@ -222,6 +248,8 @@ int main(int argc, char** argv) {
     ctx.r[1] = 0x80500000u;
     ctx.r[3] = 10u; // sum(1..10) = 55; 55 * 3 = 165
     ctx.r[4] = buf;
+    ctx.r[8] = 0x80000000u; // INT32_MIN for neg OE=1 wraparound test
+    ctx.r[9] = 0x00010000u; // 0x10000^2 overflowing mullw wraparound test
     ctx.gqr[0] = 0u; // float32 paired-singles
 
     dispatch.call(ctx, mem, 0x80004000u);
@@ -239,8 +267,21 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "Paired-Single mismatch: ps0=%.4f ps1=%.4f expected=(5.75, 4.50)\n", ps0, ps1);
         return 1;
     }
+    if (ctx.r[8] != 0x80000000u || (ctx.xer & cr::PpcContext::kXerOv) == 0u) {
+        std::fprintf(stderr, "neg(INT32_MIN) OE=1 mismatch: r8=0x%08X xer=0x%08X\n", ctx.r[8], ctx.xer);
+        return 1;
+    }
+    if (ctx.r[9] != 0u) {
+        std::fprintf(stderr, "mullw wraparound mismatch: r9=0x%08X expected=0\n", ctx.r[9]);
+        return 1;
+    }
+    if ((ctx.cr_field(0u) & 2u) == 0u || ctx.r[11] == 0u) {
+        std::fprintf(stderr, "stwcx./mftb mismatch: cr0=0x%X r11=%u\n", ctx.cr_field(0u), ctx.r[11]);
+        return 1;
+    }
 
-    std::printf("[synthetic_e2e_driver] PASS: sum(1..10)*3=%u, ps_add=(%.2f, %.2f)\n", ret, ps0, ps1);
+    std::printf("[synthetic_e2e_driver] PASS: sum(1..10)*3=%u, ps_add=(%.2f, %.2f), neg_ov=1, stwcx=1, mftb=%u\n",
+                ret, ps0, ps1, ctx.r[11]);
     return 0;
 }
 """
@@ -330,6 +371,11 @@ add_subdirectory("${CR_GEN_DIR}" "${CMAKE_BINARY_DIR}/gen")
 
 add_executable(synthetic_e2e_driver driver.cpp)
 target_link_libraries(synthetic_e2e_driver PRIVATE cr-game-recompiled cr-runtime)
+if(UNIX AND (CMAKE_CXX_COMPILER_ID STREQUAL "GNU" OR CMAKE_CXX_COMPILER_ID MATCHES "Clang"))
+    target_compile_options(cr-game-recompiled PRIVATE -fsanitize=undefined -fno-sanitize-recover=all)
+    target_compile_options(synthetic_e2e_driver PRIVATE -fsanitize=undefined -fno-sanitize-recover=all)
+    target_link_options(synthetic_e2e_driver PRIVATE -fsanitize=undefined)
+endif()
 """
     (driver_src / "CMakeLists.txt").write_text(cmakelists, encoding="utf-8")
 

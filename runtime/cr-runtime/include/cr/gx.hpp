@@ -202,6 +202,7 @@ public:
     [[nodiscard]] uint64_t total_triangles() const noexcept { return total_triangles_; }
     [[nodiscard]] uint32_t efb_copy_count() const noexcept { return efb_copy_count_; }
     [[nodiscard]] uint32_t tex_inval_count() const noexcept { return tex_inval_count_; }
+    [[nodiscard]] bool has_pending_draws() const noexcept { return !current_frame_.draws.empty(); }
 
 private:
     void process_stream(const uint8_t* buf, size_t len, bool is_dl);
@@ -293,6 +294,8 @@ private:
 
     // Current frame accumulation
     FramePacket current_frame_;
+    float next_frame_clear_color_[4] = {0.0f, 0.0f, 0.0f, 1.0f};
+    bool has_next_frame_clear_color_ = false;
     uint32_t frame_counter_ = 0;
     uint32_t efb_copy_count_ = 0;
     uint32_t tex_inval_count_ = 0;

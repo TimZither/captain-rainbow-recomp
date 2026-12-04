@@ -24,26 +24,7 @@ uint64_t steady_now_ns() noexcept {
 }
 
 // Wii Timebase ticks at BusClock / 4 = 60.75 MHz (~1,012,500 ticks per 60Hz VBlank)
-uint64_t current_wii_ticks() noexcept {
-    const auto& st = RuntimeState::instance();
-    const uint64_t retrace_ticks = static_cast<uint64_t>(st.retrace_count) * 1012500ull;
-    if (st.config.renderer.headless) {
-        // Strictly deterministic clock in headless mode so GPU vs SW and baseline diffs match frame-for-frame.
-        // Monotonic bounded sub-tick prevents busy-wait OSGetTick() loops from stalling within a frame.
-        static uint64_t s_last_retrace = UINT64_MAX;
-        static uint64_t s_sub_tick = 0u;
-        if (st.retrace_count != s_last_retrace) {
-            s_last_retrace = st.retrace_count;
-            s_sub_tick = 0u;
-        } else if (s_sub_tick < 1012000ull) {
-            s_sub_tick += 64ull;
-        }
-        return retrace_ticks + s_sub_tick;
-    }
-    const uint64_t elapsed_ns = steady_now_ns() - st.boot_time_ns;
-    const uint64_t wall_ticks = (elapsed_ns * 243ull) / 4000ull;
-    return std::max(wall_ticks, retrace_ticks);
-}
+uint64_t current_wii_ticks() noexcept;
 
 void hle_noop_ret0(PpcContext& ctx, Memory&) {
     ctx.r[3] = 0u;
@@ -95,6 +76,10 @@ struct HleSession {
     uint32_t dvd_poll_count = 0u;
     uint32_t dvd_isr_depth = 0u;
     uint32_t audio_isr_depth = 0u;
+    uint32_t last_retrace_efb_copies = 0u;
+    uint64_t headless_last_retrace = UINT64_MAX;
+    uint64_t headless_sub_tick = 0u;
+    uint64_t headless_monotonic_ticks = 0u;
     uint16_t dsp_mmio[32] = {};
     uint32_t ax_sample_accum = 0u;
     uint32_t wpad_connect_cbs[4] = {};
@@ -262,6 +247,31 @@ struct HleSession {
 
 HleSession g_session;
 
+uint64_t current_wii_ticks() noexcept {
+    const auto& st = RuntimeState::instance();
+    const uint64_t retrace_ticks = static_cast<uint64_t>(st.retrace_count) * 1012500ull;
+    if (st.config.renderer.headless) {
+        // Strictly deterministic clock in headless mode so GPU vs SW and baseline diffs match frame-for-frame.
+        // Monotonic progression never freezes even if a guest waits >16.6ms between retraces.
+        if (st.retrace_count != g_session.headless_last_retrace) {
+            g_session.headless_last_retrace = st.retrace_count;
+            g_session.headless_sub_tick = 0u;
+        } else {
+            g_session.headless_sub_tick += 64ull;
+        }
+        const uint64_t cand = retrace_ticks + g_session.headless_sub_tick;
+        if (cand > g_session.headless_monotonic_ticks) {
+            g_session.headless_monotonic_ticks = cand;
+        } else {
+            g_session.headless_monotonic_ticks += 64ull;
+        }
+        return g_session.headless_monotonic_ticks;
+    }
+    const uint64_t elapsed_ns = steady_now_ns() - st.boot_time_ns;
+    const uint64_t wall_ticks = (elapsed_ns * 243ull) / 4000ull;
+    return std::max(wall_ticks, retrace_ticks);
+}
+
 int32_t dvd_read_host_file(Memory& mem, uint32_t file_info_ptr, uint32_t dst_addr, int32_t length, int32_t offset);
 
 void check_stop_and_exit() {
@@ -280,6 +290,13 @@ void check_stop_and_exit() {
     std::_Exit(0);
 }
 
+struct ScopedDepthGuard {
+    uint32_t& depth;
+    uint32_t prev;
+    explicit ScopedDepthGuard(uint32_t& d) noexcept : depth(d), prev(d++) {}
+    ~ScopedDepthGuard() noexcept { --depth; }
+};
+
 void flush_pending_dvd_reads(Memory& mem) {
     if (g_session.pending_dvd_reads.empty()) {
         return;
@@ -288,9 +305,9 @@ void flush_pending_dvd_reads(Memory& mem) {
     batch.swap(g_session.pending_dvd_reads);
     const auto& st = RuntimeState::instance();
     const uint32_t stack_top = st.boot.dvd_isr_stack_top ? st.boot.dvd_isr_stack_top : 0x817EEFF0u;
-    const uint32_t depth = g_session.dvd_isr_depth++;
+    ScopedDepthGuard guard(g_session.dvd_isr_depth);
     PpcContext dctx;
-    dctx.r[1] = stack_top - (depth * 0x1000u);
+    dctx.r[1] = stack_top - (guard.prev * 0x1000u);
     dctx.r[2] = 0x8062D240u;
     dctx.r[13] = 0x8062AE60u;
     for (const auto& r : batch) {
@@ -301,7 +318,6 @@ void flush_pending_dvd_reads(Memory& mem) {
             DispatchTable::global().call(dctx, mem, r.cb);
         }
     }
-    --g_session.dvd_isr_depth;
 }
 
 void pace_vblank_60hz() {
@@ -331,9 +347,9 @@ void tick_audio_frame(Memory& mem) {
     }
     auto& st = RuntimeState::instance();
     const uint32_t stack_top = st.boot.audio_isr_stack_top ? st.boot.audio_isr_stack_top : 0x817F2FF0u;
-    const uint32_t depth = g_session.audio_isr_depth++;
+    ScopedDepthGuard guard(g_session.audio_isr_depth);
     PpcContext actx;
-    actx.r[1] = stack_top - (depth * 0x1000u);
+    actx.r[1] = stack_top - (guard.prev * 0x1000u);
     actx.r[2] = 0x8062D240u;
     actx.r[13] = 0x8062AE60u;
 
@@ -364,7 +380,6 @@ void tick_audio_frame(Memory& mem) {
         // Trigger __AXOutDspCallback (0x8026EB70) so __AXOutNewFrame + __AXUserCallback run
         DispatchTable::global().call(actx, mem, 0x8026EB70u);
     }
-    --g_session.audio_isr_depth;
 }
 
 bool is_main_guest_thread(const Memory& mem) noexcept {
@@ -410,8 +425,12 @@ void hle_vi_wait_for_retrace(PpcContext& ctx, Memory& mem) {
         return;
     }
     ++st.frame_count;
-    if (st.gx && st.gx->efb_copy_count() < st.frame_count) {
-        st.gx->present_frame();
+    if (st.gx) {
+        const uint32_t cur_copies = st.gx->efb_copy_count();
+        if (cur_copies == g_session.last_retrace_efb_copies && st.gx->has_pending_draws()) {
+            st.gx->present_frame();
+        }
+        g_session.last_retrace_efb_copies = cur_copies;
     }
     run_vblank_services(mem);
 
@@ -444,20 +463,27 @@ void hle_vi_wait_for_retrace(PpcContext& ctx, Memory& mem) {
 }
 
 int32_t dvd_read_host_file(Memory& mem, uint32_t file_info_ptr, uint32_t dst_addr, int32_t length, int32_t offset) {
-    if (file_info_ptr == 0u || offset < 0 || length < 0) {
+    auto fail_cmd = [&]() -> int32_t {
+        if (file_info_ptr != 0u) {
+            mem.write32(file_info_ptr + 0x0Cu, 0xFFFFFFFFu); // DVD_STATE_FATAL_ERROR
+            mem.write32(file_info_ptr + 0x18u, 0u);
+        }
         return -1;
+    };
+    if (file_info_ptr == 0u || offset < 0 || length < 0) {
+        return fail_cmd();
     }
     const uint32_t start_addr = mem.read32(file_info_ptr + 0x30u);
     const uint32_t file_len = mem.read32(file_info_ptr + 0x34u);
     const auto* entry = RuntimeState::instance().boot.lookup_by_fst_offset(start_addr);
     if (!entry) {
         std::printf("[HLE] DVDRead ERROR: unknown FST startAddr=0x%08X (len=%u)\n", start_addr, file_len);
-        return -1;
+        return fail_cmd();
     }
     std::ifstream ifs(entry->host_path, std::ios::binary);
     if (!ifs) {
         std::printf("[HLE] DVDRead ERROR: failed to open %s\n", entry->host_path.c_str());
-        return -1;
+        return fail_cmd();
     }
     const uint32_t to_read = std::min<uint32_t>(static_cast<uint32_t>(length),
                                                 (static_cast<uint32_t>(offset) < entry->file_size)
@@ -465,14 +491,14 @@ int32_t dvd_read_host_file(Memory& mem, uint32_t file_info_ptr, uint32_t dst_add
                                                     : 0u);
     if (to_read > 0u && !mem.translate_range(dst_addr, to_read)) {
         std::printf("[HLE] DVDRead ERROR: destination 0x%08X (len=0x%X) out of bounds\n", dst_addr, to_read);
-        return -1;
+        return fail_cmd();
     }
     std::vector<uint8_t> buf(to_read);
     ifs.seekg(offset, std::ios::beg);
     ifs.read(reinterpret_cast<char*>(buf.data()), static_cast<std::streamsize>(to_read));
     const auto actual = static_cast<uint32_t>(ifs.gcount());
     if (actual > 0u && !mem.write_bytes(dst_addr, buf.data(), actual)) {
-        return -1;
+        return fail_cmd();
     }
     // Update DVDCommandBlock state = 0 (DVD_STATE_END), transferredSize = actual
     mem.write32(file_info_ptr + 0x0Cu, 0u);
