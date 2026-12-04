@@ -447,28 +447,29 @@ inline void compute_present_rect(float win_w, float win_h, float target_aspect,
 }
 
 inline void resample_rgba_rect_bilinear(const std::vector<uint8_t>& src,
-                                        uint32_t fb_w, uint32_t fb_h,
+                                        uint32_t src_w, uint32_t src_h,
                                         uint32_t sx, uint32_t sy, uint32_t sw, uint32_t sh,
+                                        uint32_t dst_w, uint32_t dst_h,
                                         std::vector<uint8_t>& dst) {
-    dst.resize(static_cast<size_t>(fb_w) * static_cast<size_t>(fb_h) * 4u);
-    const float scale_x = static_cast<float>(sw) / static_cast<float>(fb_w);
-    const float scale_y = static_cast<float>(sh) / static_cast<float>(fb_h);
-    const int max_x = static_cast<int>(sx + sw) - 1;
-    const int max_y = static_cast<int>(sy + sh) - 1;
+    dst.resize(static_cast<size_t>(dst_w) * static_cast<size_t>(dst_h) * 4u);
+    const float scale_x = static_cast<float>(sw) / static_cast<float>(dst_w);
+    const float scale_y = static_cast<float>(sh) / static_cast<float>(dst_h);
+    const int max_x = std::min(static_cast<int>(src_w) - 1, static_cast<int>(sx + sw) - 1);
+    const int max_y = std::min(static_cast<int>(src_h) - 1, static_cast<int>(sy + sh) - 1);
     const int min_x = static_cast<int>(sx);
     const int min_y = static_cast<int>(sy);
 
-    for (uint32_t y = 0; y < fb_h; ++y) {
+    for (uint32_t y = 0; y < dst_h; ++y) {
         const float fy = static_cast<float>(sy) + (static_cast<float>(y) + 0.5f) * scale_y - 0.5f;
         const int iy0 = std::clamp(static_cast<int>(std::floor(fy)), min_y, max_y);
         const int iy1 = std::min(iy0 + 1, max_y);
         const float ty = std::clamp(fy - static_cast<float>(iy0), 0.0f, 1.0f);
         const float ity = 1.0f - ty;
-        const uint8_t* row0 = src.data() + static_cast<size_t>(iy0) * fb_w * 4u;
-        const uint8_t* row1 = src.data() + static_cast<size_t>(iy1) * fb_w * 4u;
-        uint8_t* out_row = dst.data() + static_cast<size_t>(y) * fb_w * 4u;
+        const uint8_t* row0 = src.data() + static_cast<size_t>(iy0) * src_w * 4u;
+        const uint8_t* row1 = src.data() + static_cast<size_t>(iy1) * src_w * 4u;
+        uint8_t* out_row = dst.data() + static_cast<size_t>(y) * dst_w * 4u;
 
-        for (uint32_t x = 0; x < fb_w; ++x) {
+        for (uint32_t x = 0; x < dst_w; ++x) {
             const float fx = static_cast<float>(sx) + (static_cast<float>(x) + 0.5f) * scale_x - 0.5f;
             const int ix0 = std::clamp(static_cast<int>(std::floor(fx)), min_x, max_x);
             const int ix1 = std::min(ix0 + 1, max_x);
@@ -600,11 +601,11 @@ void GxRenderer::start_worker_pool(uint32_t num_threads) {
     pool_gen_ = 0;
     pool_active_ = 0;
     const uint32_t workers = num_threads - 1u;
-    const int rows_per_band = static_cast<int>((fb_h_ + num_threads - 1u) / num_threads);
+    const int rows_per_band = static_cast<int>((efb_h_ + num_threads - 1u) / num_threads);
     pool_threads_.reserve(workers);
     for (uint32_t tid = 1u; tid < num_threads; ++tid) {
         const int y0 = static_cast<int>(tid) * rows_per_band;
-        const int y1 = std::min(static_cast<int>(fb_h_), y0 + rows_per_band);
+        const int y1 = std::min(static_cast<int>(efb_h_), y0 + rows_per_band);
         pool_threads_.emplace_back([this, y0, y1]() {
             uint64_t seen_gen = 0;
             for (;;) {
@@ -648,6 +649,8 @@ bool GxRenderer::init(const RendererConfig& cfg, std::string& error_out) {
     cfg_.render_scale = scale;
     fb_w_ = 640u * scale;
     fb_h_ = 480u * scale;
+    efb_w_ = 640u * scale;
+    efb_h_ = 528u * scale;
 
     if (!cfg_.headless) {
         if (!SDL_Init(SDL_INIT_VIDEO | SDL_INIT_GAMEPAD)) {
@@ -695,9 +698,10 @@ bool GxRenderer::init(const RendererConfig& cfg, std::string& error_out) {
         }
     }
 
-    // Software multi-threaded rasterizer fallback
+    // Software multi-threaded rasterizer fallback (full 640x528 Wii EFB * scale so 512x512 copies never clip)
     color_buf_.assign(static_cast<size_t>(fb_w_) * fb_h_ * 4u, 0);
-    depth_buf_.assign(static_cast<size_t>(fb_w_) * fb_h_, 1.0f);
+    sw_color_buf_.assign(static_cast<size_t>(efb_w_) * efb_h_ * 4u, 0);
+    depth_buf_.assign(static_cast<size_t>(efb_w_) * efb_h_, 1.0f);
     const uint32_t hw_threads = std::clamp(std::thread::hardware_concurrency(), 1u, 8u);
     start_worker_pool(hw_threads);
 
@@ -711,7 +715,7 @@ bool GxRenderer::init(const RendererConfig& cfg, std::string& error_out) {
         SDL_SetRenderVSync(sdl_renderer_, 1);
         sdl_texture_ = SDL_CreateTexture(sdl_renderer_, SDL_PIXELFORMAT_RGBA32,
                                          SDL_TEXTUREACCESS_STREAMING,
-                                         static_cast<int>(fb_w_), static_cast<int>(fb_h_));
+                                         static_cast<int>(efb_w_), static_cast<int>(efb_h_));
         if (!sdl_texture_) {
             error_out = std::string("SDL_CreateTexture failed: ") + SDL_GetError();
             shutdown();
@@ -772,8 +776,8 @@ void GxRenderer::clear_software_targets(const float clear_col[4]) {
                                 (static_cast<uint32_t>(cg) << 8u) |
                                 (static_cast<uint32_t>(cb) << 16u) |
                                 (static_cast<uint32_t>(ca) << 24u);
-    auto* px32 = reinterpret_cast<uint32_t*>(color_buf_.data());
-    std::fill_n(px32, static_cast<size_t>(fb_w_) * fb_h_, clear_rgba);
+    auto* px32 = reinterpret_cast<uint32_t*>(sw_color_buf_.data());
+    std::fill_n(px32, static_cast<size_t>(efb_w_) * efb_h_, clear_rgba);
     std::fill(depth_buf_.begin(), depth_buf_.end(), 1.0f);
 }
 
@@ -785,25 +789,25 @@ void GxRenderer::run_software_pass(size_t draw_begin, size_t draw_end) {
     cur_draw_end_ = draw_end;
     if (!pool_threads_.empty()) {
         const uint32_t total_threads = static_cast<uint32_t>(pool_threads_.size()) + 1u;
-        const int rows_per_band = static_cast<int>((fb_h_ + total_threads - 1u) / total_threads);
+        const int rows_per_band = static_cast<int>((efb_h_ + total_threads - 1u) / total_threads);
         {
             std::lock_guard<std::mutex> lk(pool_mtx_);
             pool_active_ = static_cast<uint32_t>(pool_threads_.size());
             ++pool_gen_;
         }
         pool_cv_.notify_all();
-        render_software_band(0, std::min(static_cast<int>(fb_h_), rows_per_band));
+        render_software_band(0, std::min(static_cast<int>(efb_h_), rows_per_band));
         {
             std::unique_lock<std::mutex> lk(pool_mtx_);
             pool_done_cv_.wait(lk, [&]() { return pool_active_ == 0u; });
         }
     } else {
-        render_software_band(0, static_cast<int>(fb_h_));
+        render_software_band(0, static_cast<int>(efb_h_));
     }
 }
 
 void GxRenderer::capture_software_efb(const gx::EfbCopyOp& op) {
-    if (op.dst_w == 0u || op.dst_h == 0u || fb_w_ == 0u || fb_h_ == 0u) return;
+    if (op.dst_w == 0u || op.dst_h == 0u || efb_w_ == 0u || efb_h_ == 0u) return;
     if (sw_efb_texs_.size() > 64u && sw_efb_texs_.find(op.dst_va) == sw_efb_texs_.end()) {
         sw_efb_texs_.clear();
     }
@@ -816,14 +820,14 @@ void GxRenderer::capture_software_efb(const gx::EfbCopyOp& op) {
         return;
     }
 
-    const uint32_t sx0 = std::min<uint32_t>(op.src_x * cfg_.render_scale, fb_w_ - 1u);
-    const uint32_t sy0 = std::min<uint32_t>(op.src_y * cfg_.render_scale, fb_h_ - 1u);
-    const uint32_t sw = std::min<uint32_t>(std::max<uint32_t>(1u, op.src_w * cfg_.render_scale), fb_w_ - sx0);
-    const uint32_t sh = std::min<uint32_t>(std::max<uint32_t>(1u, op.src_h * cfg_.render_scale), fb_h_ - sy0);
+    const uint32_t sx0 = std::min<uint32_t>(op.src_x * cfg_.render_scale, efb_w_ - 1u);
+    const uint32_t sy0 = std::min<uint32_t>(op.src_y * cfg_.render_scale, efb_h_ - 1u);
+    const uint32_t sw = std::min<uint32_t>(std::max<uint32_t>(1u, op.src_w * cfg_.render_scale), efb_w_ - sx0);
+    const uint32_t sh = std::min<uint32_t>(std::max<uint32_t>(1u, op.src_h * cfg_.render_scale), efb_h_ - sy0);
 
     for (uint32_t y = 0; y < op.dst_h; ++y) {
         const uint32_t sy = sy0 + (y * sh) / op.dst_h;
-        const uint8_t* src_row = color_buf_.data() + static_cast<size_t>(sy) * fb_w_ * 4u;
+        const uint8_t* src_row = sw_color_buf_.data() + static_cast<size_t>(sy) * efb_w_ * 4u;
         uint8_t* dst_row = tex.rgba8.data() + static_cast<size_t>(y) * op.dst_w * 4u;
         for (uint32_t x = 0; x < op.dst_w; ++x) {
             const uint32_t sx = sx0 + (x * sw) / op.dst_w;
@@ -858,10 +862,10 @@ void GxRenderer::rasterize_draw(const gx::DrawVertex* verts,
     const float half_vp_h = vp_h * 0.5f;
     const float vp_z_span = dc.vp_max_z - dc.vp_min_z;
 
-    const int sc_x0 = std::clamp(static_cast<int>(dc.scissor_x * cfg_.render_scale), 0, static_cast<int>(fb_w_));
-    const int sc_y0 = std::max(band_y0, std::clamp(static_cast<int>(dc.scissor_y * cfg_.render_scale), 0, static_cast<int>(fb_h_)));
-    const int sc_x1 = std::clamp(static_cast<int>((dc.scissor_x + dc.scissor_w) * cfg_.render_scale), 0, static_cast<int>(fb_w_));
-    const int sc_y1 = std::min(band_y1, std::clamp(static_cast<int>((dc.scissor_y + dc.scissor_h) * cfg_.render_scale), 0, static_cast<int>(fb_h_)));
+    const int sc_x0 = std::clamp(static_cast<int>(dc.scissor_x * cfg_.render_scale), 0, static_cast<int>(efb_w_));
+    const int sc_y0 = std::max(band_y0, std::clamp(static_cast<int>(dc.scissor_y * cfg_.render_scale), 0, static_cast<int>(efb_h_)));
+    const int sc_x1 = std::clamp(static_cast<int>((dc.scissor_x + dc.scissor_w) * cfg_.render_scale), 0, static_cast<int>(efb_w_));
+    const int sc_y1 = std::min(band_y1, std::clamp(static_cast<int>((dc.scissor_y + dc.scissor_h) * cfg_.render_scale), 0, static_cast<int>(efb_h_)));
     if (sc_x0 >= sc_x1 || sc_y0 >= sc_y1) {
         return;
     }
@@ -987,7 +991,7 @@ void GxRenderer::rasterize_draw(const gx::DrawVertex* verts,
                 float e0 = e0_row;
                 float e1 = e1_row;
                 float e2 = e2_row;
-                const size_t row_off = static_cast<size_t>(py) * fb_w_;
+                const size_t row_off = static_cast<size_t>(py) * efb_w_;
 
                 for (int px = min_x; px <= max_x; ++px, e0 += de0_dx, e1 += de1_dx, e2 += de2_dx) {
                     if ((e0_tl ? (e0 < 0.0f) : (e0 <= 0.0f)) ||
@@ -1060,7 +1064,7 @@ void GxRenderer::rasterize_draw(const gx::DrawVertex* verts,
                         depth_buf_[pidx] = z;
                     }
 
-                    blend_pixel(dc, fast_src_alpha_blend, src, &color_buf_[pidx * 4u]);
+                    blend_pixel(dc, fast_src_alpha_blend, src, &sw_color_buf_[pidx * 4u]);
                 }
                 e0_row += de0_dy;
                 e1_row += de1_dy;
@@ -1102,7 +1106,13 @@ bool GxRenderer::render_and_present(const gx::FramePacket& frame, const gx::GxFi
         return true;
     }
 
-    const bool want_dump = (cfg_.dump_frame > 0u && frame.frame_index == cfg_.dump_frame && !cfg_.dump_path.empty());
+    std::string dump_target;
+    if (cfg_.dump_frame > 0u && frame.frame_index == cfg_.dump_frame && !cfg_.dump_path.empty()) {
+        dump_target = cfg_.dump_path;
+    } else if (auto dit = cfg_.dump_frames.find(frame.frame_index); dit != cfg_.dump_frames.end() && !dit->second.empty()) {
+        dump_target = dit->second;
+    }
+    const bool want_dump = !dump_target.empty();
     const bool want_bench = cfg_.force_render && (frame.frame_index >= cfg_.force_render_from);
     const bool want_readback = want_dump || cfg_.readback_rgba;
     if (cfg_.headless && !want_readback && !want_bench) {
@@ -1117,9 +1127,9 @@ bool GxRenderer::render_and_present(const gx::FramePacket& frame, const gx::GxFi
             return false;
         }
         const bool ok = gpu_->render_frame(frame, gx, want_readback ? &color_buf_ : nullptr);
-        if (ok && want_dump && save_ppm(cfg_.dump_path)) {
+        if (ok && want_dump && save_ppm(dump_target)) {
             std::printf("[GxRenderer] Saved GPU frame %u screenshot to %s (%zu batched draws, %zu tris, %ux%u)\n",
-                        frame.frame_index, cfg_.dump_path.c_str(), frame.draws.size(),
+                        frame.frame_index, dump_target.c_str(), frame.draws.size(),
                         frame.vertices.size() / 3u, fb_w_, fb_h_);
         }
         const auto t_end = std::chrono::steady_clock::now();
@@ -1166,38 +1176,32 @@ bool GxRenderer::render_and_present(const gx::FramePacket& frame, const gx::GxFi
         run_software_pass(draw_cursor, frame.draws.size());
     }
 
-    const uint32_t disp_x = std::min<uint32_t>(frame.disp_src_x * cfg_.render_scale, fb_w_ - 1u);
-    const uint32_t disp_y = std::min<uint32_t>(frame.disp_src_y * cfg_.render_scale, fb_h_ - 1u);
-    const uint32_t disp_w = std::min<uint32_t>(std::max<uint32_t>(1u, frame.disp_src_w * cfg_.render_scale), fb_w_ - disp_x);
-    const uint32_t disp_h = std::min<uint32_t>(std::max<uint32_t>(1u, frame.disp_src_h * cfg_.render_scale), fb_h_ - disp_y);
-    const bool needs_disp_scale = (disp_x != 0u || disp_y != 0u || disp_w != fb_w_ || disp_h != fb_h_);
+    const uint32_t disp_x = std::min<uint32_t>(frame.disp_src_x * cfg_.render_scale, efb_w_ - 1u);
+    const uint32_t disp_y = std::min<uint32_t>(frame.disp_src_y * cfg_.render_scale, efb_h_ - 1u);
+    const uint32_t disp_w = std::min<uint32_t>(std::max<uint32_t>(1u, frame.disp_src_w * cfg_.render_scale), efb_w_ - disp_x);
+    const uint32_t disp_h = std::min<uint32_t>(std::max<uint32_t>(1u, frame.disp_src_h * cfg_.render_scale), efb_h_ - disp_y);
 
-    if (want_readback && needs_disp_scale) {
-        std::vector<uint8_t> scaled;
-        resample_rgba_rect_bilinear(color_buf_, fb_w_, fb_h_, disp_x, disp_y, disp_w, disp_h, scaled);
-        if (cfg_.headless) {
-            color_buf_.swap(scaled);
-            if (want_dump && save_ppm(cfg_.dump_path)) {
-                std::printf("[GxRenderer] Saved frame %u screenshot to %s (%zu batched draws, %zu tris, %ux%u)\n",
-                            frame.frame_index, cfg_.dump_path.c_str(), frame.draws.size(),
-                            frame.vertices.size() / 3u, fb_w_, fb_h_);
-            }
-        } else if (want_dump && write_rgba_ppm(cfg_.dump_path, scaled, fb_w_, fb_h_)) {
+    if (want_readback) {
+        if (disp_x == 0u && disp_y == 0u && disp_w == fb_w_ && disp_h == fb_h_ && efb_w_ == fb_w_) {
+            color_buf_.resize(static_cast<size_t>(fb_w_) * fb_h_ * 4u);
+            std::memcpy(color_buf_.data(), sw_color_buf_.data(), color_buf_.size());
+        } else {
+            resample_rgba_rect_bilinear(sw_color_buf_, efb_w_, efb_h_,
+                                        disp_x, disp_y, disp_w, disp_h,
+                                        fb_w_, fb_h_, color_buf_);
+        }
+        if (want_dump && save_ppm(dump_target)) {
             std::printf("[GxRenderer] Saved frame %u screenshot to %s (%zu batched draws, %zu tris, %ux%u)\n",
-                        frame.frame_index, cfg_.dump_path.c_str(), frame.draws.size(),
+                        frame.frame_index, dump_target.c_str(), frame.draws.size(),
                         frame.vertices.size() / 3u, fb_w_, fb_h_);
         }
-    } else if (want_dump && save_ppm(cfg_.dump_path)) {
-        std::printf("[GxRenderer] Saved frame %u screenshot to %s (%zu batched draws, %zu tris, %ux%u)\n",
-                    frame.frame_index, cfg_.dump_path.c_str(), frame.draws.size(),
-                    frame.vertices.size() / 3u, fb_w_, fb_h_);
     }
 
     if (!cfg_.headless && sdl_renderer_ && sdl_texture_) {
         if (!poll_sdl_events()) {
             return false;
         }
-        SDL_UpdateTexture(sdl_texture_, nullptr, color_buf_.data(), static_cast<int>(fb_w_ * 4u));
+        SDL_UpdateTexture(sdl_texture_, nullptr, sw_color_buf_.data(), static_cast<int>(efb_w_ * 4u));
         SDL_SetRenderDrawColor(sdl_renderer_, 0, 0, 0, 255);
         SDL_RenderClear(sdl_renderer_);
         int out_w = static_cast<int>(fb_w_);

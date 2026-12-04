@@ -564,6 +564,71 @@ std::vector<SceneSpec> build_scenes(cr::Memory& mem) {
         scenes.push_back(std::move(s));
     }
 
+    // 10. Tall 512x512 offscreen EFB pass -> GXCopyTex preserving rows 480..511
+    {
+        constexpr uint32_t kTallEfbVa = 0x802C0000u;
+        SceneSpec s;
+        s.name = "efb_copy_512x512_tall";
+        s.min_psnr_db = 28.0;
+        s.max_mae = 5.0;
+        s.frame = make_frame(frame_id++, 0.0f, 0.0f, 0.0f, 1.0f);
+
+        // Pass 1: 512x512 EFB render (cyan field + orange band strictly in rows 480..511)
+        push_rect(s.frame.vertices, -1.0f, -1.0f, 1.0f, 1.0f, -0.5f, -0.5f, 0.1f, 0.7f, 0.9f, 1.0f);
+        push_rect(s.frame.vertices, -1.0f, -1.0f, 1.0f, -0.875f, -0.4f, -0.4f, 1.0f, 0.4f, 0.0f, 1.0f);
+        for (uint32_t i = 0; i < 2u; ++i) {
+            auto dc = make_dc(i * 6u, 6u);
+            dc.vp_w = 512.0f;
+            dc.vp_h = 512.0f;
+            dc.scissor_w = 512u;
+            dc.scissor_h = 512u;
+            dc.num_tev_stages = 1u;
+            dc.tev_stages[0].color_env = cr::gx::kTevColorPassRas;
+            dc.tev_stages[0].alpha_env = cr::gx::kTevAlphaPassRas;
+            s.frame.draws.push_back(dc);
+        }
+
+        // Copy full 512x512 EFB -> 256x256 texture, then clear EFB
+        cr::gx::EfbCopyOp op;
+        op.draw_end = 2u;
+        op.src_x = 0u;
+        op.src_y = 0u;
+        op.src_w = 512u;
+        op.src_h = 512u;
+        op.dst_va = kTallEfbVa;
+        op.dst_w = 256u;
+        op.dst_h = 256u;
+        op.copy_fmt = 6u;
+        op.is_depth_copy = false;
+        op.clear_after = true;
+        op.clear_color[0] = 0.05f;
+        op.clear_color[1] = 0.05f;
+        op.clear_color[2] = 0.05f;
+        op.clear_color[3] = 1.0f;
+        s.frame.efb_copies.push_back(op);
+
+        // Pass 2: sample copied 512x512 texture across the 640x480 screen
+        push_rect(s.frame.vertices, -1.0f, -1.0f, 1.0f, 1.0f, -0.5f, -0.5f, 1.0f, 1.0f, 1.0f, 1.0f, 0u);
+        auto dc2 = make_dc(12u, 6u);
+        dc2.tex_bound[0] = true;
+        dc2.tex_keys[0] = cr::gx::TextureKey{kTallEfbVa, 256u, 256u, 6u, 0u, 0u, 0u};
+        dc2.tex_data_hash[0] = 0u;
+        dc2.num_tev_stages = 1u;
+        dc2.tev_stages[0].color_env = cr::gx::kTevColorModTexRas;
+        dc2.tev_stages[0].alpha_env = cr::gx::kTevAlphaModTexRas;
+        dc2.tev_stages[0].tex_enable = true;
+        dc2.tev_stages[0].tex_map = 0u;
+        dc2.tev_stages[0].tex_coord = 0u;
+        s.frame.draws.push_back(dc2);
+
+        s.sw_sanity = [](const std::vector<uint8_t>& px) {
+            // Middle must be cyan; bottom rows (sampled from EFB rows 480..511) must be orange
+            return px_near(px, 320u, 240u, 26, 179, 230, 15) &&
+                   px_near(px, 320u, 468u, 255, 102, 0, 15);
+        };
+        scenes.push_back(std::move(s));
+    }
+
     return scenes;
 }
 

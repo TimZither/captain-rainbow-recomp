@@ -754,7 +754,10 @@ void test_wii_loader_case_insensitive() {
     CHECK(ent != nullptr);
     if (ent) {
         CHECK(fs::exists(ent->host_path, ec));
-        CHECK(fs::path(ent->host_path).filename() == "Test.BRSTM");
+        CHECK(fs::equivalent(fs::path(ent->host_path), audio_dir / "Test.BRSTM", ec));
+        std::ifstream ifs(ent->host_path, std::ios::binary);
+        std::string got((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+        CHECK(got == "HELLO");
     }
 
     fs::remove_all(tmp_root, ec);

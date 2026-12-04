@@ -13,7 +13,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Install dependencies
-        run: brew install ninja sdl3
+        run: brew install ninja sdl3 glslang
       - name: Configure
         run: cmake --preset default
       - name: Build

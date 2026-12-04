@@ -32,6 +32,7 @@ struct RendererConfig {
     uint32_t render_scale = 1; // 1 = 640x480, 2 = 1280x960, etc.
     uint32_t dump_frame = 0;   // 0 = disabled
     std::string dump_path;
+    std::unordered_map<uint32_t, std::string> dump_frames; // Optional multi-frame dump map (frame -> path)
 };
 
 struct InputState {
@@ -86,8 +87,11 @@ private:
     RendererConfig cfg_;
     uint32_t fb_w_ = 640;
     uint32_t fb_h_ = 480;
-    std::vector<uint8_t> color_buf_; // RGBA8
-    std::vector<float> depth_buf_;   // [0..1]
+    uint32_t efb_w_ = 640;
+    uint32_t efb_h_ = 528;
+    std::vector<uint8_t> color_buf_;    // Output/readback RGBA8 (fb_w_ x fb_h_)
+    std::vector<uint8_t> sw_color_buf_; // Software EFB RGBA8 (efb_w_ x efb_h_)
+    std::vector<float> depth_buf_;      // Software EFB Z24 [0..1] (efb_w_ x efb_h_)
     InputState input_;
 
     // Persistent worker thread pool for zero-overhead parallel band rasterization

@@ -1,8 +1,11 @@
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>
+#include <filesystem>
 #include <iostream>
+#include <sstream>
 #include <string>
+#include <vector>
 
 #include "cr/dispatch.hpp"
 #include "cr/hle.hpp"
@@ -13,6 +16,9 @@
 
 int main(int argc, char** argv) {
     std::string data_dir;
+    std::vector<uint32_t> dump_frame_list;
+    std::string dump_dir;
+    std::string dump_suffix = ".ppm";
     cr::hle::RuntimeConfig cfg;
     cfg.max_frames = 0; // Run interactively until window close / Escape unless --max-frames is specified
     cfg.trace_mmio = false;
@@ -48,17 +54,46 @@ int main(int argc, char** argv) {
             cfg.renderer.dump_frame = static_cast<uint32_t>(std::strtoul(argv[++i], nullptr, 10));
         } else if (arg == "--dump-path" && i + 1 < argc) {
             cfg.renderer.dump_path = argv[++i];
+        } else if (arg == "--dump-frames" && i + 1 < argc) {
+            std::stringstream ss(argv[++i]);
+            std::string tok;
+            while (std::getline(ss, tok, ',')) {
+                if (tok.empty()) continue;
+                const uint32_t f = static_cast<uint32_t>(std::strtoul(tok.c_str(), nullptr, 10));
+                if (f > 0u) {
+                    dump_frame_list.push_back(f);
+                }
+            }
+        } else if (arg == "--dump-dir" && i + 1 < argc) {
+            dump_dir = argv[++i];
+        } else if (arg == "--dump-suffix" && i + 1 < argc) {
+            dump_suffix = argv[++i];
         } else if (arg == "--save-dir" && i + 1 < argc) {
             cfg.nand_dir = argv[++i];
         } else if (arg == "--scale" && i + 1 < argc) {
             cfg.renderer.render_scale = std::clamp(static_cast<uint32_t>(std::strtoul(argv[++i], nullptr, 10)), 1u, 4u);
         } else if (arg == "-h" || arg == "--help") {
             std::cerr << "Usage: " << argv[0]
-                      << " --data <extracted/DATA> [--save-dir <dir>] [--scale 1..4] [--widescreen] [--software] [--headless] [--bench] [--bench-from N] [--max-frames N] [--dump-frame N --dump-path out.ppm] [--trace]\n";
+                      << " --data <extracted/DATA> [--save-dir <dir>] [--scale 1..4] [--widescreen] [--software] [--headless] [--bench] [--bench-from N] [--max-frames N] [--dump-frame N --dump-path out.ppm] [--dump-frames N1,N2,... --dump-dir <dir> [--dump-suffix .ppm]] [--trace]\n";
             return 0;
         } else {
             std::cerr << "Error: unknown or incomplete argument: " << arg << "\n";
             return 1;
+        }
+    }
+
+    if (!dump_frame_list.empty()) {
+        if (dump_dir.empty()) {
+            std::cerr << "Error: --dump-dir <dir> is required when using --dump-frames\n";
+            return 1;
+        }
+        std::error_code ec;
+        std::filesystem::create_directories(dump_dir, ec);
+        for (uint32_t f : dump_frame_list) {
+            char name_buf[64];
+            std::snprintf(name_buf, sizeof(name_buf), "frame_%05u", f);
+            const auto out_path = std::filesystem::path(dump_dir) / (std::string(name_buf) + dump_suffix);
+            cfg.renderer.dump_frames[f] = out_path.string();
         }
     }
 

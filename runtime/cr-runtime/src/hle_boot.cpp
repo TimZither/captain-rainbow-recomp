@@ -26,9 +26,22 @@ uint64_t steady_now_ns() noexcept {
 // Wii Timebase ticks at BusClock / 4 = 60.75 MHz (~1,012,500 ticks per 60Hz VBlank)
 uint64_t current_wii_ticks() noexcept {
     const auto& st = RuntimeState::instance();
+    const uint64_t retrace_ticks = static_cast<uint64_t>(st.retrace_count) * 1012500ull;
+    if (st.config.renderer.headless) {
+        // Strictly deterministic clock in headless mode so GPU vs SW and baseline diffs match frame-for-frame.
+        // Monotonic bounded sub-tick prevents busy-wait OSGetTick() loops from stalling within a frame.
+        static uint64_t s_last_retrace = UINT64_MAX;
+        static uint64_t s_sub_tick = 0u;
+        if (st.retrace_count != s_last_retrace) {
+            s_last_retrace = st.retrace_count;
+            s_sub_tick = 0u;
+        } else if (s_sub_tick < 1012000ull) {
+            s_sub_tick += 64ull;
+        }
+        return retrace_ticks + s_sub_tick;
+    }
     const uint64_t elapsed_ns = steady_now_ns() - st.boot_time_ns;
     const uint64_t wall_ticks = (elapsed_ns * 243ull) / 4000ull;
-    const uint64_t retrace_ticks = static_cast<uint64_t>(st.retrace_count) * 1012500ull;
     return std::max(wall_ticks, retrace_ticks);
 }
 

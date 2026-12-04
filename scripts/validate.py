@@ -440,7 +440,10 @@ def stage_game(args: argparse.Namespace, build_dir: Path, work_dir: Path, report
             {},
         )
 
-    frames = [int(x.strip()) for x in args.game_frames.split(",") if x.strip()]
+    frames = sorted({int(x.strip()) for x in args.game_frames.split(",") if x.strip()})
+    if not frames:
+        return StageResult("game", "SKIP", time.monotonic() - t0, "No game frames specified", {})
+
     dumps_dir = report_dir / "game_frames"
     dumps_dir.mkdir(parents=True, exist_ok=True)
     save_dir = work_dir / "game_saves"
@@ -452,6 +455,51 @@ def stage_game(args: argparse.Namespace, build_dir: Path, work_dir: Path, report
     if update_dir:
         update_dir.mkdir(parents=True, exist_ok=True)
 
+    frames_csv = ",".join(str(f) for f in frames)
+    max_frame = max(frames)
+
+    def run_player_batch(mode: str) -> Tuple[bool, str]:
+        for fnum in frames:
+            stale = dumps_dir / f"frame_{fnum:05d}_{mode}.ppm"
+            if stale.exists():
+                stale.unlink()
+        mode_save = save_dir / mode
+        if mode_save.exists():
+            shutil.rmtree(mode_save)
+        cmd = [
+            str(player_exe),
+            "--data",
+            str(data_dir),
+            "--save-dir",
+            str(mode_save),
+            "--headless",
+            "--scale",
+            str(args.game_scale),
+            "--max-frames",
+            str(max_frame),
+            "--dump-frames",
+            frames_csv,
+            "--dump-dir",
+            str(dumps_dir),
+            "--dump-suffix",
+            f"_{mode}.ppm",
+        ]
+        if mode == "sw":
+            cmd.append("--software")
+        if args.auto_press_a:
+            cmd.append("--auto-press-a")
+        r = run_cmd(cmd, timeout=args.game_timeout)
+        if r.returncode != 0:
+            return False, "\n".join(r.stdout.splitlines()[-20:])
+        return True, ""
+
+    print(
+        f"[validate]   running single-pass GPU & SW headless cr-player for frames [{frames_csv}] (max={max_frame})...",
+        flush=True,
+    )
+    gpu_run_ok, gpu_run_err = run_player_batch("gpu")
+    sw_run_ok, sw_run_err = run_player_batch("sw")
+
     frame_reports: List[Dict[str, Any]] = []
     failures = 0
 
@@ -460,35 +508,10 @@ def stage_game(args: argparse.Namespace, build_dir: Path, work_dir: Path, report
         gpu_ppm_path = dumps_dir / f"frame_{fnum:05d}_gpu.ppm"
         sw_ppm_path = dumps_dir / f"frame_{fnum:05d}_sw.ppm"
 
-        def run_player(mode: str, out_ppm: Path) -> Tuple[bool, str]:
-            cmd = [
-                str(player_exe),
-                "--data",
-                str(data_dir),
-                "--save-dir",
-                str(save_dir / f"{mode}_{fnum}"),
-                "--headless",
-                "--scale",
-                str(args.game_scale),
-                "--max-frames",
-                str(fnum),
-                "--dump-frame",
-                str(fnum),
-                "--dump-path",
-                str(out_ppm),
-            ]
-            if mode == "sw":
-                cmd.append("--software")
-            if args.auto_press_a:
-                cmd.append("--auto-press-a")
-            r = run_cmd(cmd, timeout=args.game_timeout)
-            if r.returncode != 0 or not out_ppm.is_file():
-                return False, "\n".join(r.stdout.splitlines()[-20:])
-            return True, ""
-
-        print(f"[validate]   frame {fnum}: running GPU & SW headless cr-player...", flush=True)
-        gpu_ok, gpu_err = run_player("gpu", gpu_ppm_path)
-        sw_ok, sw_err = run_player("sw", sw_ppm_path)
+        gpu_ok = gpu_run_ok and gpu_ppm_path.is_file()
+        sw_ok = sw_run_ok and sw_ppm_path.is_file()
+        gpu_err = gpu_run_err if not gpu_run_ok else ("" if gpu_ok else f"Missing {gpu_ppm_path.name}")
+        sw_err = sw_run_err if not sw_run_ok else ("" if sw_ok else f"Missing {sw_ppm_path.name}")
         frec["gpu_ok"] = gpu_ok
         frec["sw_ok"] = sw_ok
         if not gpu_ok:
