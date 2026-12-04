@@ -251,7 +251,11 @@ struct PpcContext {
     } else if (x >= 2147483647.0) {
         res = std::numeric_limits<int32_t>::max();
     } else {
+#if defined(CR_PLATFORM_PS3) || defined(__lv2ppu__)
+        res = static_cast<int32_t>(::nearbyint(x));
+#else
         res = static_cast<int32_t>(std::nearbyint(x));
+#endif
     }
     const uint64_t bits = 0xFFF8000000000000ull | static_cast<uint32_t>(res);
     return std::bit_cast<double>(bits);
@@ -264,7 +268,11 @@ struct PpcContext {
     } else if (x >= 2147483647.0) {
         res = std::numeric_limits<int32_t>::max();
     } else {
+#if defined(CR_PLATFORM_PS3) || defined(__lv2ppu__)
+        res = static_cast<int32_t>(::trunc(x));
+#else
         res = static_cast<int32_t>(std::trunc(x));
+#endif
     }
     const uint64_t bits = 0xFFF8000000000000ull | static_cast<uint32_t>(res);
     return std::bit_cast<double>(bits);
@@ -272,6 +280,14 @@ struct PpcContext {
 
 [[nodiscard]] inline double ppc_fres(double x) noexcept {
     return static_cast<double>(1.0f / static_cast<float>(x));
+}
+
+[[nodiscard]] inline double ppc_fma(double a, double b, double c) noexcept {
+#if defined(CR_PLATFORM_PS3) || defined(__lv2ppu__)
+    return ::fma(a, b, c);
+#else
+    return std::fma(a, b, c);
+#endif
 }
 
 [[nodiscard]] inline double ppc_frsqrte(double x) noexcept {

@@ -1,0 +1,18 @@
+// PlayStation 3 RSX Vertex Program (PSL1GHT cgcomp -v)
+// Maps Wii GX clip-space NDC Z [-1 near .. 0 far] -> RSX [0 near .. 1 far] via z' = w + z.
+
+void main(
+    float4 in_pos    : POSITION,
+    float4 in_col    : COLOR0,
+    float4 in_uv01   : TEXCOORD0, // xy = UV0 (for stage 0), zw = UV1 (for stage 1)
+    out float4 out_pos   : POSITION,
+    out float4 out_col   : COLOR0,
+    out float4 out_uv01  : TEXCOORD0,
+    out float2 out_zw    : TEXCOORD1
+) {
+    float z_rsx = in_pos.w + in_pos.z;
+    out_pos  = float4(in_pos.x, in_pos.y, z_rsx, in_pos.w);
+    out_col  = in_col;
+    out_uv01 = in_uv01;
+    out_zw   = float2(z_rsx, in_pos.w);
+}

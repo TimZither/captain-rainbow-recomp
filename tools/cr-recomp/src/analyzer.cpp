@@ -307,38 +307,70 @@ AnalysisResult Analyzer::analyze(const DolImage& dol) const {
         return !inside_extab_body(va) && !interior_addrs.count(va);
     };
 
-    // 2b. Pre-identify jump tables in .data* so we don't confuse case labels with functions
-    std::unordered_set<uint32_t> jump_table_data_words;
+    // 2b. Pre-identify jump tables in .data* so we don't confuse case labels with functions.
+    // First collect every detected jump-table start address so adjacent tables in .rodata never bleed into each other.
+    struct PendingJumpTable {
+        uint32_t pc = 0;
+        uint32_t fstart = 0;
+        uint32_t fmax = 0;
+        uint32_t table_addr = 0;
+        const DolSection* ts = nullptr;
+    };
+    std::vector<PendingJumpTable> pending_jtables;
+    std::unordered_set<uint32_t> jump_table_starts;
     for (const auto& ts : dol.text_sections()) {
         for (uint32_t off = 0; off + 4u <= ts.size; off += 4u) {
             const uint32_t pc = ts.address + off;
             if (*dol.read32(pc) == 0x4E800420u) { // bctr
                 auto it = starts.upper_bound(pc);
                 const uint32_t fstart = (it != starts.begin()) ? *std::prev(it) : ts.address;
+                const uint32_t next_auth = (it != starts.end()) ? *it : ts.end();
+                const auto eti = extab_funcs.find(fstart);
+                const uint32_t fmax = (eti != extab_funcs.end()) ? std::min(eti->second, next_auth) : next_auth;
                 if (auto tbl = detect_jump_table_addr(dol, fstart, pc)) {
-                    const auto* ds = dol.find_data_section(*tbl);
-                    if (ds) {
-                        uint32_t cur = *tbl;
-                        while (cur + 4u <= ds->end()) {
-                            const auto target = dol.read32(cur);
-                            if (!target || (*target & 3u) != 0u || !ts.contains(*target)) {
-                                break;
-                            }
-                            if (*target < fstart || (*target > pc + 0x10000u)) {
-                                break;
-                            }
-                            jump_table_data_words.insert(cur);
-                            // Mark switch case target span as interior so non-extabindex switches aren't split across blr
-                            const uint32_t lo = std::min(pc, *target) + 4u;
-                            const uint32_t hi = std::max(pc, *target);
-                            for (uint32_t a = lo; a <= hi; a += 4u) {
-                                interior_addrs.insert(a);
-                            }
-                            cur += 4u;
-                        }
-                    }
+                    jump_table_starts.insert(*tbl);
+                    pending_jtables.push_back(PendingJumpTable{pc, fstart, fmax, *tbl, &ts});
                 }
             }
+        }
+    }
+
+    auto has_stack_prologue = [&](uint32_t va) -> bool {
+        const auto w = dol.read32(va);
+        if (!w) return false;
+        const PpcInsn insn{*w};
+        // stwu r1, -N(r1) or mflr r0
+        return (insn.op() == 37u && insn.rS() == 1u && insn.rA() == 1u && insn.simm() < 0) ||
+               (*w == 0x7C0802A6u);
+    };
+
+    std::unordered_set<uint32_t> jump_table_data_words;
+    for (const auto& pj : pending_jtables) {
+        const auto* ds = dol.find_data_section(pj.table_addr);
+        if (!ds) continue;
+        uint32_t cur = pj.table_addr;
+        while (cur + 4u <= ds->end()) {
+            if (cur > pj.table_addr && jump_table_starts.count(cur)) {
+                break; // Hit the start of an adjacent switch's jump table in .rodata
+            }
+            const auto target = dol.read32(cur);
+            if (!target || (*target & 3u) != 0u || !pj.ts->contains(*target)) {
+                break;
+            }
+            if (*target < pj.fstart || *target >= pj.fmax || (*target > pj.pc + 0x10000u)) {
+                break;
+            }
+            if (*target != pj.fstart && has_stack_prologue(*target)) {
+                break; // Hit a vtable/function-pointer entry immediately following the jump table
+            }
+            jump_table_data_words.insert(cur);
+            // Mark switch case target span as interior so non-extabindex switches aren't split across blr
+            const uint32_t lo = std::min(pj.pc, *target) + 4u;
+            const uint32_t hi = std::max(pj.pc, *target);
+            for (uint32_t a = lo; a <= hi; a += 4u) {
+                interior_addrs.insert(a);
+            }
+            cur += 4u;
         }
     }
 
@@ -554,6 +586,9 @@ AnalysisResult Analyzer::analyze(const DolImage& dol) const {
                         jt.table_addr = *tbl;
                         std::set<uint32_t> uniq;
                         for (uint32_t cur = *tbl; cur + 4u <= ds->end(); cur += 4u) {
+                            if (cur > *tbl && jump_table_starts.count(cur)) {
+                                break;
+                            }
                             const auto target = dol.read32(cur);
                             if (!target || (*target & 3u) != 0u) {
                                 break;

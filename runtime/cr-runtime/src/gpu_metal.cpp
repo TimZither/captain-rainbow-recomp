@@ -999,8 +999,8 @@ public:
             return false;
         }
 
-        // Initial vertex buffer (8 MB = 131,072 vertices)
-        if (!ensure_vertex_buffer(8u * 1024u * 1024u)) {
+        // Initial vertex buffer (512 KB = 5,461 vertices; grows dynamically on demand)
+        if (!ensure_vertex_buffer(512u * 1024u)) {
             error_out = "Failed to allocate GPU vertex buffer";
             shutdown();
             return false;
@@ -1028,6 +1028,7 @@ public:
             if (entry.tex) SDL_ReleaseGPUTexture(device_, entry.tex);
         }
         tex_cache_.clear();
+        gpu_tex_bytes_ = 0;
         for (auto& [k, entry] : efb_pool_) {
             if (entry.tex) SDL_ReleaseGPUTexture(device_, entry.tex);
         }
@@ -1078,7 +1079,7 @@ public:
         SDL_GPUCommandBuffer* cmd = SDL_AcquireGPUCommandBuffer(device_);
         if (!cmd) return false;
 
-        if (!upload_frame_resources(cmd, frame, vtx_bytes, total_tex_bytes)) {
+        if (!upload_frame_resources(cmd, frame, gx, vtx_bytes, total_tex_bytes)) {
             SDL_CancelGPUCommandBuffer(cmd);
             return false;
         }
@@ -1196,13 +1197,29 @@ private:
     }
 
     size_t prepare_frame_textures(const gx::FramePacket& frame, const gx::GxFifoProcessor& gx) {
-        // Evict caches strictly BEFORE populating this frame's bindings so in-frame targets are never released mid-frame
-        if (tex_cache_.size() > 4096u) {
+        ++gpu_frame_tick_;
+        // Byte-budget LRU eviction strictly BEFORE populating this frame's bindings (never evicts current frame)
+        constexpr size_t kMaxGpuTexBytes = 64u * 1024u * 1024u;
+        if (gpu_tex_bytes_ > kMaxGpuTexBytes || tex_cache_.size() > 4096u) {
             SDL_WaitForGPUIdle(device_);
-            for (auto& [k, entry] : tex_cache_) {
-                if (entry.tex) SDL_ReleaseGPUTexture(device_, entry.tex);
+            const size_t target_bytes = (kMaxGpuTexBytes * 3u) / 4u;
+            std::vector<std::pair<uint64_t, gx::TextureKey>> lru;
+            lru.reserve(tex_cache_.size());
+            for (const auto& [k, entry] : tex_cache_) {
+                lru.emplace_back(entry.last_used, k);
             }
-            tex_cache_.clear();
+            std::sort(lru.begin(), lru.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
+            for (const auto& [tick, k] : lru) {
+                (void)tick;
+                if (gpu_tex_bytes_ <= target_bytes && tex_cache_.size() <= 3072u) {
+                    break;
+                }
+                if (auto it = tex_cache_.find(k); it != tex_cache_.end()) {
+                    if (it->second.tex) SDL_ReleaseGPUTexture(device_, it->second.tex);
+                    gpu_tex_bytes_ -= it->second.bytes;
+                    tex_cache_.erase(it);
+                }
+            }
         }
         if (efb_pool_.size() > 64u) {
             SDL_WaitForGPUIdle(device_);
@@ -1236,11 +1253,12 @@ private:
                     }
                     auto it = tex_cache_.find(key);
                     if (it != tex_cache_.end()) {
+                        it->second.last_used = gpu_frame_tick_;
                         draw_gpu_texs_[di][t] = it->second.tex;
                         if (it->second.data_hash != dhash) {
                             if (const auto* cpu_tex = gx.get_or_decode_texture(key, dhash)) {
                                 it->second.data_hash = dhash;
-                                uploads_.push_back({it->second.tex, cpu_tex});
+                                uploads_.push_back({key, it->second.tex, cpu_tex, cpu_tex->width, cpu_tex->height, cpu_tex->rgba8.size()});
                                 total_tex_bytes += cpu_tex->rgba8.size();
                             }
                         }
@@ -1255,10 +1273,12 @@ private:
                         tci.num_levels = 1;
                         tci.sample_count = SDL_GPU_SAMPLECOUNT_1;
                         if (SDL_GPUTexture* gt = SDL_CreateGPUTexture(device_, &tci)) {
-                            tex_cache_.emplace(key, CachedGpuTex{gt, dhash});
+                            const size_t sz = cpu_tex->rgba8.size();
+                            tex_cache_.emplace(key, CachedGpuTex{gt, dhash, sz, gpu_frame_tick_});
+                            gpu_tex_bytes_ += sz;
                             draw_gpu_texs_[di][t] = gt;
-                            uploads_.push_back({gt, cpu_tex});
-                            total_tex_bytes += cpu_tex->rgba8.size();
+                            uploads_.push_back({key, gt, cpu_tex, cpu_tex->width, cpu_tex->height, sz});
+                            total_tex_bytes += sz;
                         }
                     }
                 }
@@ -1287,6 +1307,7 @@ private:
 
     bool upload_frame_resources(SDL_GPUCommandBuffer* cmd,
                                 const gx::FramePacket& frame,
+                                const gx::GxFifoProcessor& gx,
                                 size_t vtx_bytes,
                                 size_t total_tex_bytes) {
         if (vtx_bytes == 0u && uploads_.empty()) {
@@ -1304,10 +1325,14 @@ private:
             if (!mapped) return false;
             size_t off = 0;
             for (const auto& up : uploads_) {
-                std::memcpy(mapped + off, up.cpu_tex->rgba8.data(), up.cpu_tex->rgba8.size());
-                off += up.cpu_tex->rgba8.size();
+                std::memcpy(mapped + off, up.cpu_tex->rgba8.data(), up.bytes);
+                off += up.bytes;
             }
             SDL_UnmapGPUTransferBuffer(device_, tex_xfer_);
+            // Free redundant CPU RGBA8 copies now that pixels are staged for GPU upload
+            for (const auto& up : uploads_) {
+                gx.release_cpu_texture_pixels(up.key);
+            }
         }
 
         SDL_GPUCopyPass* copy = SDL_BeginGPUCopyPass(cmd);
@@ -1323,15 +1348,15 @@ private:
                 SDL_GPUTextureTransferInfo src{};
                 src.transfer_buffer = tex_xfer_;
                 src.offset = off;
-                src.pixels_per_row = up.cpu_tex->width;
-                src.rows_per_layer = up.cpu_tex->height;
+                src.pixels_per_row = up.width;
+                src.rows_per_layer = up.height;
                 SDL_GPUTextureRegion dst{};
                 dst.texture = up.gpu_tex;
-                dst.w = up.cpu_tex->width;
-                dst.h = up.cpu_tex->height;
+                dst.w = up.width;
+                dst.h = up.height;
                 dst.d = 1;
                 SDL_UploadToGPUTexture(copy, &src, &dst, false);
-                off += static_cast<Uint32>(up.cpu_tex->rgba8.size());
+                off += static_cast<Uint32>(up.bytes);
             }
         }
         SDL_EndGPUCopyPass(copy);
@@ -1660,7 +1685,7 @@ private:
     bool ensure_tex_transfer(size_t bytes) {
         if (tex_xfer_ && tex_xfer_cap_ >= bytes) return true;
         if (tex_xfer_) { SDL_ReleaseGPUTransferBuffer(device_, tex_xfer_); tex_xfer_ = nullptr; }
-        const size_t new_cap = std::max<size_t>(bytes, std::max<size_t>(4u * 1024u * 1024u, tex_xfer_cap_ * 2u));
+        const size_t new_cap = std::max<size_t>(bytes, std::max<size_t>(512u * 1024u, tex_xfer_cap_ * 2u));
         SDL_GPUTransferBufferCreateInfo tci{};
         tci.usage = SDL_GPU_TRANSFERBUFFERUSAGE_UPLOAD;
         tci.size = static_cast<Uint32>(new_cap);
@@ -1839,8 +1864,12 @@ private:
     SDL_GPUFence* prev_fence_ = nullptr;
 
     struct PendingTex {
+        gx::TextureKey key;
         SDL_GPUTexture* gpu_tex;
         const gx::DecodedTexture* cpu_tex;
+        uint16_t width;
+        uint16_t height;
+        size_t bytes;
     };
     struct EfbTextureEntry {
         SDL_GPUTexture* tex = nullptr;
@@ -1854,9 +1883,13 @@ private:
     struct CachedGpuTex {
         SDL_GPUTexture* tex = nullptr;
         uint32_t data_hash = 0;
+        size_t bytes = 0;
+        uint64_t last_used = 0;
     };
     std::unordered_map<uint64_t, SDL_GPUGraphicsPipeline*> pipelines_;
     std::unordered_map<gx::TextureKey, CachedGpuTex, gx::TextureKeyHash> tex_cache_;
+    size_t gpu_tex_bytes_ = 0;
+    uint64_t gpu_frame_tick_ = 0;
     std::unordered_map<uint64_t, EfbTextureEntry> efb_pool_;
     std::unordered_map<uint32_t, EfbTextureEntry> efb_texs_;
 };

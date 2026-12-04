@@ -26,6 +26,7 @@ public:
     using WgPipeWriteFn = std::function<void(const void* data, size_t size)>;
 
     Memory();
+    ~Memory();
     Memory(const Memory&) = delete;
     Memory& operator=(const Memory&) = delete;
     Memory(Memory&&) = delete;
@@ -136,18 +137,18 @@ public:
         if (const uint8_t* p = translate_range(addr, 2u)) [[likely]] {
             uint16_t v = 0;
             std::memcpy(&v, p, sizeof(v));
-            return v;
+            return bswap16_from_le(v);
         }
-        return bswap16(read16(addr));
+        return bswap16_any(read16(addr));
     }
 
     [[nodiscard]] inline uint32_t read32_le(uint32_t addr) const noexcept {
         if (const uint8_t* p = translate_range(addr, 4u)) [[likely]] {
             uint32_t v = 0;
             std::memcpy(&v, p, sizeof(v));
-            return v;
+            return bswap32_from_le(v);
         }
-        return bswap32(read32(addr));
+        return bswap32_any(read32(addr));
     }
 
     [[nodiscard]] inline float read_f32(uint32_t addr) const noexcept {
@@ -218,19 +219,21 @@ public:
     }
 
     inline void write16_le(uint32_t addr, uint16_t v) noexcept {
+        const uint16_t le = bswap16_from_le(v);
         if (uint8_t* p = translate_range(addr, 2u)) [[likely]] {
-            std::memcpy(p, &v, sizeof(v));
+            std::memcpy(p, &le, sizeof(le));
             return;
         }
-        write16(addr, bswap16(v));
+        write16(addr, bswap16_any(v));
     }
 
     inline void write32_le(uint32_t addr, uint32_t v) noexcept {
+        const uint32_t le = bswap32_from_le(v);
         if (uint8_t* p = translate_range(addr, 4u)) [[likely]] {
-            std::memcpy(p, &v, sizeof(v));
+            std::memcpy(p, &le, sizeof(le));
             return;
         }
-        write32(addr, bswap32(v));
+        write32(addr, bswap32_any(v));
     }
 
     inline void write_f32(uint32_t addr, float v) noexcept {
@@ -245,27 +248,49 @@ public:
     void psq_load(PpcContext& ctx, uint32_t frD, uint32_t addr, uint32_t w, uint32_t i) const noexcept;
     void psq_store(const PpcContext& ctx, uint32_t frS, uint32_t addr, uint32_t w, uint32_t i) noexcept;
 
+    [[nodiscard]] static inline uint16_t bswap16_any(uint16_t v) noexcept {
+#if defined(__clang__) || defined(__GNUC__)
+        return __builtin_bswap16(v);
+#else
+        return static_cast<uint16_t>((v << 8u) | (v >> 8u));
+#endif
+    }
+
+    [[nodiscard]] static inline uint32_t bswap32_any(uint32_t v) noexcept {
+#if defined(__clang__) || defined(__GNUC__)
+        return __builtin_bswap32(v);
+#else
+        return ((v & 0x000000FFu) << 24u) |
+               ((v & 0x0000FF00u) << 8u) |
+               ((v & 0x00FF0000u) >> 8u) |
+               ((v & 0xFF000000u) >> 24u);
+#endif
+    }
+
+    [[nodiscard]] static inline uint16_t bswap16_from_le(uint16_t v) noexcept {
+        if constexpr (std::endian::native == std::endian::big) {
+            return bswap16_any(v);
+        }
+        return v;
+    }
+
+    [[nodiscard]] static inline uint32_t bswap32_from_le(uint32_t v) noexcept {
+        if constexpr (std::endian::native == std::endian::big) {
+            return bswap32_any(v);
+        }
+        return v;
+    }
+
     [[nodiscard]] static inline uint16_t bswap16(uint16_t v) noexcept {
         if constexpr (std::endian::native == std::endian::little) {
-#if defined(__clang__) || defined(__GNUC__)
-            return __builtin_bswap16(v);
-#else
-            return static_cast<uint16_t>((v << 8u) | (v >> 8u));
-#endif
+            return bswap16_any(v);
         }
         return v;
     }
 
     [[nodiscard]] static inline uint32_t bswap32(uint32_t v) noexcept {
         if constexpr (std::endian::native == std::endian::little) {
-#if defined(__clang__) || defined(__GNUC__)
-            return __builtin_bswap32(v);
-#else
-            return ((v & 0x000000FFu) << 24u) |
-                   ((v & 0x0000FF00u) << 8u) |
-                   ((v & 0x00FF0000u) >> 8u) |
-                   ((v & 0xFF000000u) >> 24u);
-#endif
+            return bswap32_any(v);
         }
         return v;
     }
@@ -275,20 +300,22 @@ public:
 #if defined(__clang__) || defined(__GNUC__)
             return __builtin_bswap64(v);
 #else
-            return (static_cast<uint64_t>(bswap32(static_cast<uint32_t>(v))) << 32u) |
-                   static_cast<uint64_t>(bswap32(static_cast<uint32_t>(v >> 32u)));
+            return (static_cast<uint64_t>(bswap32_any(static_cast<uint32_t>(v))) << 32u) |
+                   static_cast<uint64_t>(bswap32_any(static_cast<uint32_t>(v >> 32u)));
 #endif
         }
         return v;
     }
 
 private:
-    std::vector<uint8_t> mem1_;
-    std::vector<uint8_t> mem2_;
-    std::vector<uint8_t> locked_cache_;
     uint8_t* mem1_ptr_ = nullptr;
     uint8_t* mem2_ptr_ = nullptr;
     uint8_t* lc_ptr_ = nullptr;
+    bool mem1_mapped_ = false;
+    bool mem2_mapped_ = false;
+    std::vector<uint8_t> mem1_fallback_;
+    std::vector<uint8_t> mem2_fallback_;
+    std::vector<uint8_t> locked_cache_;
     MmioReadFn mmio_read_;
     MmioWriteFn mmio_write_;
     WgPipeWriteFn wgpipe_write_;

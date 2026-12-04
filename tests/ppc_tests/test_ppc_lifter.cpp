@@ -1687,6 +1687,109 @@ void test_dol_malformed_bounds() {
     CHECK(dol.text_sections().empty());
 }
 
+void test_memory_demand_paged_and_endian_helpers() {
+    cr::Memory mem;
+    // Demand-paged zero-initialized MEM1 and MEM2
+    CHECK(mem.read32(0x80001000u) == 0u);
+    CHECK(mem.read32(0x90001000u) == 0u);
+
+    // Big-endian write/read + little-endian byte-reversed helpers (lwbrx/lhbrx/stwbrx/sthbrx)
+    mem.write32(0x80001000u, 0x11223344u);
+    CHECK(mem.read8(0x80001000u) == 0x11u);
+    CHECK(mem.read8(0x80001003u) == 0x44u);
+    CHECK(mem.read32_le(0x80001000u) == 0x44332211u);
+    CHECK(mem.read16_le(0x80001000u) == 0x2211u);
+
+    mem.write32_le(0x90002000u, 0xAABBCCDDu);
+    CHECK(mem.read32(0x90002000u) == 0xDDCCBBAAu);
+    mem.write16_le(0x90002004u, 0x1234u);
+    CHECK(mem.read16(0x90002004u) == 0x3412u);
+
+    // reset() must clear both MEM1 and MEM2 cleanly (via MADV_DONTNEED on POSIX)
+    mem.reset();
+    CHECK(mem.read32(0x80001000u) == 0u);
+    CHECK(mem.read32(0x90002000u) == 0u);
+    CHECK(mem.read16(0x90002004u) == 0u);
+}
+
+void test_dispatch_table_compact_memory_and_prologue() {
+    auto& tbl = cr::DispatchTable::global();
+    // Configure full 3.8 MB Wii .text range (950,000 instruction slots)
+    tbl.configure_dense_range(0x80004000u, 0x803C4000u);
+
+    static int g_fn_hits = 0;
+    static int g_hle_hits = 0;
+    static int g_trace_hits = 0;
+    g_fn_hits = g_hle_hits = g_trace_hits = 0;
+
+    auto normal_fn = [](cr::PpcContext&, cr::Memory&) { ++g_fn_hits; };
+    auto hle_fn = [](cr::PpcContext&, cr::Memory&) { ++g_hle_hits; };
+    auto trace_cb = [](uint32_t, const cr::PpcContext&) { ++g_trace_hits; };
+
+    tbl.register_fn(0x80004100u, normal_fn);
+    tbl.register_fn(0x80004200u, normal_fn);
+    tbl.register_hle(0x80004200u, hle_fn);
+    tbl.register_fn(0x81000000u, normal_fn); // sparse out-of-range
+
+    // Compact table must stay well under 2.5 MB (vs 15.2 MB before optimization!)
+    const size_t bytes = tbl.memory_bytes();
+    CHECK(bytes > 0u && bytes < 2500000u);
+
+    cr::PpcContext ctx;
+    cr::Memory mem;
+    tbl.set_trace_callback(trace_cb);
+
+    CHECK(!cr::dispatch_prologue(0x80004100u, ctx, mem));
+    CHECK(g_trace_hits == 1 && g_hle_hits == 0);
+
+    CHECK(cr::dispatch_prologue(0x80004200u, ctx, mem));
+    CHECK(g_trace_hits == 2 && g_hle_hits == 1);
+
+    CHECK(tbl.lookup(0x80004100u) == normal_fn);
+    CHECK(tbl.lookup(0x80004200u) == hle_fn);
+    CHECK(tbl.lookup(0x81000000u) == normal_fn);
+
+    tbl.set_trace_callback(nullptr);
+    tbl.configure_dense_range(0u, 0u);
+}
+
+void test_gx_cpu_tex_lru_and_release() {
+    cr::Memory mem;
+    cr::gx::GxFifoProcessor gx(mem);
+    gx.set_max_tex_cache_bytes(1024u); // Tight 1 KB RGBA8 CPU cache budget (each 16x16 RGBA8 = 1024 B)
+
+    // Write two distinct 16x16 I8 textures in guest MEM1 (256 bytes each)
+    for (uint32_t i = 0; i < 256u; ++i) {
+        mem.write8(0x80100000u + i, static_cast<uint8_t>(i));
+        mem.write8(0x80101000u + i, static_cast<uint8_t>(255u - i));
+    }
+
+    cr::gx::TextureKey k1{};
+    k1.addr = 0x80100000u;
+    k1.width = 16u;
+    k1.height = 16u;
+    k1.format = 1u; // I8
+
+    cr::gx::TextureKey k2 = k1;
+    k2.addr = 0x80101000u;
+
+    const auto* t1 = gx.get_or_decode_texture(k1, 111u);
+    CHECK(t1 != nullptr && t1->rgba8.size() == 1024u);
+    CHECK(gx.tex_cache_bytes() == 1024u);
+
+    // Decoding k2 must evict LRU k1 to keep CPU cache <= 1024 B
+    const auto* t2 = gx.get_or_decode_texture(k2, 222u);
+    CHECK(t2 != nullptr && t2->rgba8.size() == 1024u);
+    CHECK(gx.tex_cache_bytes() <= 1024u);
+
+    // Post-GPU-upload pixel release must drop CPU RGBA8 memory to 0 and re-decode cleanly if needed again
+    gx.release_cpu_texture_pixels(k2);
+    CHECK(gx.tex_cache_bytes() == 0u);
+    const auto* t2_again = gx.get_or_decode_texture(k2, 222u);
+    CHECK(t2_again != nullptr && t2_again->rgba8.size() == 1024u);
+    CHECK(t2_again->rgba8[0] == 255u);
+}
+
 } // namespace
 
 int main() {
@@ -1711,6 +1814,9 @@ int main() {
     test_lifter_ub_free_oe_atomic_and_mftb();
     test_analyzer_jump_table_clobber_and_switch_span();
     test_dol_malformed_bounds();
+    test_memory_demand_paged_and_endian_helpers();
+    test_dispatch_table_compact_memory_and_prologue();
+    test_gx_cpu_tex_lru_and_release();
 
     if (g_failures == 0) {
         std::printf("All PPC runtime & lifter tests PASSED!\n");

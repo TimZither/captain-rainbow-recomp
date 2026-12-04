@@ -2,6 +2,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
+#include <iomanip>
 #include <iostream>
 #include <sstream>
 #include <string>
@@ -13,6 +14,10 @@
 #include "cr/ppc_context.hpp"
 #include "cr/wii_loader.hpp"
 #include "recomp_decls.hpp"
+
+#if defined(CR_PLATFORM_PS3) || defined(__lv2ppu__)
+#include <sysmodule/sysmodule.h>
+#endif
 
 int main(int argc, char** argv) {
     std::string data_dir;
@@ -90,17 +95,30 @@ int main(int argc, char** argv) {
         std::error_code ec;
         std::filesystem::create_directories(dump_dir, ec);
         for (uint32_t f : dump_frame_list) {
-            char name_buf[64];
-            std::snprintf(name_buf, sizeof(name_buf), "frame_%05u", f);
-            const auto out_path = std::filesystem::path(dump_dir) / (std::string(name_buf) + dump_suffix);
+            std::ostringstream fname;
+            fname << "frame_" << std::setw(5) << std::setfill('0') << f << dump_suffix;
+            const auto out_path = std::filesystem::path(dump_dir) / fname.str();
             cfg.renderer.dump_frames[f] = out_path.string();
         }
     }
 
     if (data_dir.empty()) {
+#if defined(CR_PLATFORM_PS3) || defined(__lv2ppu__)
+        data_dir = "/dev_hdd0/game/R7CJ01/USRDIR/DATA";
+        if (cfg.nand_dir.empty()) {
+            cfg.nand_dir = "/dev_hdd0/game/R7CJ01/USRDIR/saves";
+        }
+        cfg.renderer.widescreen = true;
+        cfg.renderer.render_scale = 1; // 640x480 -> RSX scales to 720p/1080p display
+#else
         std::cerr << "Error: --data <extracted/DATA> is required\n";
         return 1;
+#endif
     }
+
+#if defined(CR_PLATFORM_PS3) || defined(__lv2ppu__)
+    sysModuleLoad(SYSMODULE_FS);
+#endif
 
     cr::Memory mem;
     cr::WiiBootImage boot;

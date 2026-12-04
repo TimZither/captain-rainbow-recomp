@@ -4,6 +4,18 @@
 #include <cmath>
 #include <cstring>
 
+#if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#elif !defined(CR_PLATFORM_PS3) && !defined(__lv2ppu__)
+#include <sys/mman.h>
+#endif
+
 namespace cr {
 
 namespace {
@@ -78,19 +90,66 @@ inline void quantize_store(Memory& mem, uint32_t addr, float val, uint32_t type,
     }
 }
 
+uint8_t* alloc_demand_paged_zero(size_t size, bool& out_mapped, std::vector<uint8_t>& fallback) {
+    out_mapped = false;
+#if defined(_WIN32)
+    if (void* p = VirtualAlloc(nullptr, size, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE)) {
+        out_mapped = true;
+        return static_cast<uint8_t*>(p);
+    }
+#elif !defined(CR_PLATFORM_PS3) && !defined(__lv2ppu__)
+    void* p = mmap(nullptr, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (p != MAP_FAILED && p != nullptr) {
+        out_mapped = true;
+        return static_cast<uint8_t*>(p);
+    }
+#endif
+    fallback.assign(size, 0u);
+    return fallback.data();
+}
+
+void free_demand_paged(uint8_t* ptr, size_t size, bool mapped) noexcept {
+    if (!mapped || !ptr) return;
+#if defined(_WIN32)
+    (void)size;
+    VirtualFree(ptr, 0, MEM_RELEASE);
+#elif !defined(CR_PLATFORM_PS3) && !defined(__lv2ppu__)
+    munmap(ptr, size);
+#else
+    (void)ptr;
+    (void)size;
+#endif
+}
+
+void zero_demand_paged(uint8_t* ptr, size_t size, bool mapped) noexcept {
+    if (!ptr) return;
+#if !defined(_WIN32) && !defined(CR_PLATFORM_PS3) && !defined(__lv2ppu__) && defined(MADV_DONTNEED)
+    if (mapped && madvise(ptr, size, MADV_DONTNEED) == 0) {
+        return;
+    }
+#else
+    (void)mapped;
+#endif
+    std::memset(ptr, 0, size);
+}
+
 } // namespace
 
 Memory::Memory()
-    : mem1_(kMem1Size, 0),
-      mem2_(kMem2Size, 0),
-      locked_cache_(kLockedCacheSize, 0),
-      mem1_ptr_(mem1_.data()),
-      mem2_ptr_(mem2_.data()),
-      lc_ptr_(locked_cache_.data()) {}
+    : locked_cache_(kLockedCacheSize, 0) {
+    mem1_ptr_ = alloc_demand_paged_zero(kMem1Size, mem1_mapped_, mem1_fallback_);
+    mem2_ptr_ = alloc_demand_paged_zero(kMem2Size, mem2_mapped_, mem2_fallback_);
+    lc_ptr_ = locked_cache_.data();
+}
+
+Memory::~Memory() {
+    free_demand_paged(mem1_ptr_, kMem1Size, mem1_mapped_);
+    free_demand_paged(mem2_ptr_, kMem2Size, mem2_mapped_);
+}
 
 void Memory::reset() {
-    std::fill(mem1_.begin(), mem1_.end(), 0);
-    std::fill(mem2_.begin(), mem2_.end(), 0);
+    zero_demand_paged(mem1_ptr_, kMem1Size, mem1_mapped_);
+    zero_demand_paged(mem2_ptr_, kMem2Size, mem2_mapped_);
     std::fill(locked_cache_.begin(), locked_cache_.end(), 0);
 }
 

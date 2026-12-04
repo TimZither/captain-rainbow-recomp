@@ -1,13 +1,16 @@
 #pragma once
 
-#include <condition_variable>
 #include <cstdint>
 #include <memory>
-#include <mutex>
 #include <string>
-#include <thread>
 #include <unordered_map>
 #include <vector>
+
+#if !defined(CR_PLATFORM_PS3) && !defined(__lv2ppu__)
+#include <condition_variable>
+#include <mutex>
+#include <thread>
+#endif
 
 #include "cr/gx.hpp"
 
@@ -19,6 +22,9 @@ struct SDL_Gamepad;
 namespace cr {
 
 class GpuBackend;
+#if defined(CR_PLATFORM_PS3) || defined(__lv2ppu__)
+class Ps3Input;
+#endif
 
 struct RendererConfig {
     bool headless = false;
@@ -94,6 +100,7 @@ private:
     std::vector<float> depth_buf_;      // Software EFB Z24 [0..1] (efb_w_ x efb_h_)
     InputState input_;
 
+#if !defined(CR_PLATFORM_PS3) && !defined(__lv2ppu__)
     // Persistent worker thread pool for zero-overhead parallel band rasterization
     std::vector<std::thread> pool_threads_;
     std::mutex pool_mtx_;
@@ -102,16 +109,21 @@ private:
     uint64_t pool_gen_ = 0;
     uint32_t pool_active_ = 0;
     bool pool_stop_ = false;
+#endif
     const gx::FramePacket* cur_frame_ = nullptr;
     size_t cur_draw_begin_ = 0;
     size_t cur_draw_end_ = 0;
     std::vector<std::array<const gx::DecodedTexture*, 8>> cur_draw_texs_;
     std::unordered_map<uint32_t, gx::DecodedTexture> sw_efb_texs_;
 
+#if defined(CR_PLATFORM_PS3) || defined(__lv2ppu__)
+    std::unique_ptr<Ps3Input> ps3_input_;
+#else
     SDL_Window* window_ = nullptr;
     SDL_Renderer* sdl_renderer_ = nullptr;
     SDL_Texture* sdl_texture_ = nullptr;
     SDL_Gamepad* gamepad_ = nullptr;
+#endif
     std::unique_ptr<GpuBackend> gpu_;
     float gp_ir_x_ = 0.0f;
     float gp_ir_y_ = 0.0f;

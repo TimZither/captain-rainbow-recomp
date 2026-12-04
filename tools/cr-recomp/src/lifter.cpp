@@ -165,15 +165,15 @@ bool Lifter::lift_instruction(uint32_t pc,
                     return true;
                 case 14u: // ps_madds0
                     out << "    { const double c0 = static_cast<double>(static_cast<float>(ctx.f[" << i.rC()
-                        << "].ps0)); ctx.set_ps(" << i.rD() << "u, std::fma(ctx.f[" << i.rA() << "].ps0, c0, ctx.f["
-                        << i.rB() << "].ps0), std::fma(ctx.f[" << i.rA() << "].ps1, c0, ctx.f[" << i.rB()
+                        << "].ps0)); ctx.set_ps(" << i.rD() << "u, cr::ppc_fma(ctx.f[" << i.rA() << "].ps0, c0, ctx.f["
+                        << i.rB() << "].ps0), cr::ppc_fma(ctx.f[" << i.rA() << "].ps1, c0, ctx.f[" << i.rB()
                         << "].ps1)); }\n";
                     emit_cr1_if(out, i.rc());
                     return true;
                 case 15u: // ps_madds1
                     out << "    { const double c1 = static_cast<double>(static_cast<float>(ctx.f[" << i.rC()
-                        << "].ps1)); ctx.set_ps(" << i.rD() << "u, std::fma(ctx.f[" << i.rA() << "].ps0, c1, ctx.f["
-                        << i.rB() << "].ps0), std::fma(ctx.f[" << i.rA() << "].ps1, c1, ctx.f[" << i.rB()
+                        << "].ps1)); ctx.set_ps(" << i.rD() << "u, cr::ppc_fma(ctx.f[" << i.rA() << "].ps0, c1, ctx.f["
+                        << i.rB() << "].ps0), cr::ppc_fma(ctx.f[" << i.rA() << "].ps1, c1, ctx.f[" << i.rB()
                         << "].ps1)); }\n";
                     emit_cr1_if(out, i.rc());
                     return true;
@@ -216,33 +216,33 @@ bool Lifter::lift_instruction(uint32_t pc,
                     emit_cr1_if(out, i.rc());
                     return true;
                 case 28u: // ps_msub
-                    out << "    ctx.set_ps(" << i.rD() << "u, std::fma(ctx.f[" << i.rA()
+                    out << "    ctx.set_ps(" << i.rD() << "u, cr::ppc_fma(ctx.f[" << i.rA()
                         << "].ps0, static_cast<double>(static_cast<float>(ctx.f[" << i.rC() << "].ps0)), -ctx.f["
-                        << i.rB() << "].ps0), std::fma(ctx.f[" << i.rA()
+                        << i.rB() << "].ps0), cr::ppc_fma(ctx.f[" << i.rA()
                         << "].ps1, static_cast<double>(static_cast<float>(ctx.f[" << i.rC() << "].ps1)), -ctx.f["
                         << i.rB() << "].ps1));\n";
                     emit_cr1_if(out, i.rc());
                     return true;
                 case 29u: // ps_madd
-                    out << "    ctx.set_ps(" << i.rD() << "u, std::fma(ctx.f[" << i.rA()
+                    out << "    ctx.set_ps(" << i.rD() << "u, cr::ppc_fma(ctx.f[" << i.rA()
                         << "].ps0, static_cast<double>(static_cast<float>(ctx.f[" << i.rC() << "].ps0)), ctx.f["
-                        << i.rB() << "].ps0), std::fma(ctx.f[" << i.rA()
+                        << i.rB() << "].ps0), cr::ppc_fma(ctx.f[" << i.rA()
                         << "].ps1, static_cast<double>(static_cast<float>(ctx.f[" << i.rC() << "].ps1)), ctx.f["
                         << i.rB() << "].ps1));\n";
                     emit_cr1_if(out, i.rc());
                     return true;
                 case 30u: // ps_nmsub
-                    out << "    ctx.set_ps(" << i.rD() << "u, -std::fma(ctx.f[" << i.rA()
+                    out << "    ctx.set_ps(" << i.rD() << "u, -cr::ppc_fma(ctx.f[" << i.rA()
                         << "].ps0, static_cast<double>(static_cast<float>(ctx.f[" << i.rC() << "].ps0)), -ctx.f["
-                        << i.rB() << "].ps0), -std::fma(ctx.f[" << i.rA()
+                        << i.rB() << "].ps0), -cr::ppc_fma(ctx.f[" << i.rA()
                         << "].ps1, static_cast<double>(static_cast<float>(ctx.f[" << i.rC() << "].ps1)), -ctx.f["
                         << i.rB() << "].ps1));\n";
                     emit_cr1_if(out, i.rc());
                     return true;
                 case 31u: // ps_nmadd
-                    out << "    ctx.set_ps(" << i.rD() << "u, -std::fma(ctx.f[" << i.rA()
+                    out << "    ctx.set_ps(" << i.rD() << "u, -cr::ppc_fma(ctx.f[" << i.rA()
                         << "].ps0, static_cast<double>(static_cast<float>(ctx.f[" << i.rC() << "].ps0)), ctx.f["
-                        << i.rB() << "].ps0), -std::fma(ctx.f[" << i.rA()
+                        << i.rB() << "].ps0), -cr::ppc_fma(ctx.f[" << i.rA()
                         << "].ps1, static_cast<double>(static_cast<float>(ctx.f[" << i.rC() << "].ps1)), ctx.f["
                         << i.rB() << "].ps1));\n";
                     emit_cr1_if(out, i.rc());
@@ -1057,25 +1057,25 @@ bool Lifter::lift_instruction(uint32_t pc,
                     emit_cr1_if(out, i.rc());
                     return true;
                 case 28u: // fmsubs
-                    out << "    ctx.set_f_single(" << i.rD() << "u, std::fma(ctx.f[" << i.rA()
+                    out << "    ctx.set_f_single(" << i.rD() << "u, cr::ppc_fma(ctx.f[" << i.rA()
                         << "].ps0, static_cast<double>(static_cast<float>(ctx.f[" << i.rC() << "].ps0)), -ctx.f["
                         << i.rB() << "].ps0));\n";
                     emit_cr1_if(out, i.rc());
                     return true;
                 case 29u: // fmadds
-                    out << "    ctx.set_f_single(" << i.rD() << "u, std::fma(ctx.f[" << i.rA()
+                    out << "    ctx.set_f_single(" << i.rD() << "u, cr::ppc_fma(ctx.f[" << i.rA()
                         << "].ps0, static_cast<double>(static_cast<float>(ctx.f[" << i.rC() << "].ps0)), ctx.f["
                         << i.rB() << "].ps0));\n";
                     emit_cr1_if(out, i.rc());
                     return true;
                 case 30u: // fnmsubs
-                    out << "    ctx.set_f_single(" << i.rD() << "u, -std::fma(ctx.f[" << i.rA()
+                    out << "    ctx.set_f_single(" << i.rD() << "u, -cr::ppc_fma(ctx.f[" << i.rA()
                         << "].ps0, static_cast<double>(static_cast<float>(ctx.f[" << i.rC() << "].ps0)), -ctx.f["
                         << i.rB() << "].ps0));\n";
                     emit_cr1_if(out, i.rc());
                     return true;
                 case 31u: // fnmadds
-                    out << "    ctx.set_f_single(" << i.rD() << "u, -std::fma(ctx.f[" << i.rA()
+                    out << "    ctx.set_f_single(" << i.rD() << "u, -cr::ppc_fma(ctx.f[" << i.rA()
                         << "].ps0, static_cast<double>(static_cast<float>(ctx.f[" << i.rC() << "].ps0)), ctx.f["
                         << i.rB() << "].ps0));\n";
                     emit_cr1_if(out, i.rc());
@@ -1118,22 +1118,22 @@ bool Lifter::lift_instruction(uint32_t pc,
                     emit_cr1_if(out, i.rc());
                     return true;
                 case 28u: // fmsub
-                    out << "    ctx.set_f_double(" << i.rD() << "u, std::fma(ctx.f[" << i.rA() << "].ps0, ctx.f["
+                    out << "    ctx.set_f_double(" << i.rD() << "u, cr::ppc_fma(ctx.f[" << i.rA() << "].ps0, ctx.f["
                         << i.rC() << "].ps0, -ctx.f[" << i.rB() << "].ps0));\n";
                     emit_cr1_if(out, i.rc());
                     return true;
                 case 29u: // fmadd
-                    out << "    ctx.set_f_double(" << i.rD() << "u, std::fma(ctx.f[" << i.rA() << "].ps0, ctx.f["
+                    out << "    ctx.set_f_double(" << i.rD() << "u, cr::ppc_fma(ctx.f[" << i.rA() << "].ps0, ctx.f["
                         << i.rC() << "].ps0, ctx.f[" << i.rB() << "].ps0));\n";
                     emit_cr1_if(out, i.rc());
                     return true;
                 case 30u: // fnmsub
-                    out << "    ctx.set_f_double(" << i.rD() << "u, -std::fma(ctx.f[" << i.rA() << "].ps0, ctx.f["
+                    out << "    ctx.set_f_double(" << i.rD() << "u, -cr::ppc_fma(ctx.f[" << i.rA() << "].ps0, ctx.f["
                         << i.rC() << "].ps0, -ctx.f[" << i.rB() << "].ps0));\n";
                     emit_cr1_if(out, i.rc());
                     return true;
                 case 31u: // fnmadd
-                    out << "    ctx.set_f_double(" << i.rD() << "u, -std::fma(ctx.f[" << i.rA() << "].ps0, ctx.f["
+                    out << "    ctx.set_f_double(" << i.rD() << "u, -cr::ppc_fma(ctx.f[" << i.rA() << "].ps0, ctx.f["
                         << i.rC() << "].ps0, ctx.f[" << i.rB() << "].ps0));\n";
                     emit_cr1_if(out, i.rc());
                     return true;
@@ -1232,9 +1232,7 @@ void Lifter::emit_function(const DolImage& dol,
     ++stats.functions_lifted;
     out << "void " << fn.name << "(cr::PpcContext& ctx, cr::Memory& mem) {\n";
     out << "    (void)ctx; (void)mem;\n";
-    out << "    cr::DispatchTable::global().trace_enter(" << hex32(fn.start) << ", ctx);\n";
-    out << "    if (auto hle = cr::DispatchTable::global().lookup_hle(" << hex32(fn.start)
-        << ")) [[unlikely]] { hle(ctx, mem); return; }\n";
+    out << "    if (cr::dispatch_prologue(" << hex32(fn.start) << ", ctx, mem)) [[unlikely]] return;\n";
 
     bool pending_label = false;
     for (uint32_t pc = fn.start; pc < fn.end; pc += 4u) {
@@ -1356,17 +1354,25 @@ bool Lifter::emit_project(const DolImage& dol,
         }
     }
 
-    // 3. Emit recomp_register.cpp
+    // 3. Emit recomp_register.cpp (compact static table avoids giant function prologue/epilogue)
     {
         std::ostringstream reg;
         reg << "#include \"recomp_decls.hpp\"\n\n"
             << "namespace cr::recompiled {\n\n"
-            << "void register_all_functions(cr::DispatchTable& table) {\n"
-            << "    table.configure_dense_range(" << hex32(dol.min_text_addr()) << ", " << hex32(dol.max_text_addr()) << ");\n";
+            << "namespace {\n"
+            << "struct FnEntry { uint32_t addr; cr::RecompFn fn; };\n"
+            << "constexpr FnEntry kAllFunctions[] = {\n";
         for (const auto& fn : analysis.functions) {
-            reg << "    table.register_fn(" << hex32(fn.start) << ", &" << fn.name << ");\n";
+            reg << "    {" << hex32(fn.start) << ", &" << fn.name << "},\n";
         }
-        reg << "}\n\n"
+        reg << "};\n"
+            << "} // namespace\n\n"
+            << "void register_all_functions(cr::DispatchTable& table) {\n"
+            << "    table.configure_dense_range(" << hex32(dol.min_text_addr()) << ", " << hex32(dol.max_text_addr()) << ");\n"
+            << "    for (const auto& e : kAllFunctions) {\n"
+            << "        table.register_fn(e.addr, e.fn);\n"
+            << "    }\n"
+            << "}\n\n"
             << "} // namespace cr::recompiled\n";
         if (!write_if_changed(fs::path(output_dir) / "recomp_register.cpp", reg.str())) {
             return false;
@@ -1385,12 +1391,23 @@ bool Lifter::emit_project(const DolImage& dol,
            << "target_include_directories(cr-game-recompiled PUBLIC \"${CMAKE_CURRENT_SOURCE_DIR}\")\n"
            << "target_link_libraries(cr-game-recompiled PUBLIC cr-runtime)\n"
            << "target_compile_features(cr-game-recompiled PUBLIC cxx_std_20)\n"
+           << "if(CR_PLATFORM_PS3)\n"
+           << "    # Size-conscious optimization avoiding GCC 13 PowerPC64 -Os save/restore stub ICE\n"
+           << "    set(_cr_recomp_opt_gcc -O2 -fno-inline-functions -fno-unroll-loops -fno-align-functions -fno-align-loops -fno-align-jumps)\n"
+           << "    set(_cr_recomp_opt_msvc /O1)\n"
+           << "elseif(CR_COMPACT_CODEGEN)\n"
+           << "    set(_cr_recomp_opt_gcc -Os)\n"
+           << "    set(_cr_recomp_opt_msvc /O1)\n"
+           << "else()\n"
+           << "    set(_cr_recomp_opt_gcc -O2)\n"
+           << "    set(_cr_recomp_opt_msvc /O2)\n"
+           << "endif()\n"
            << "if(CMAKE_CXX_COMPILER_ID MATCHES \"Clang\")\n"
-           << "    target_compile_options(cr-game-recompiled PRIVATE -O2 -Wno-unused-label -Wno-unreachable-code)\n"
+           << "    target_compile_options(cr-game-recompiled PRIVATE ${_cr_recomp_opt_gcc} -Wno-unused-label -Wno-unreachable-code)\n"
            << "elseif(CMAKE_CXX_COMPILER_ID STREQUAL \"GNU\")\n"
-           << "    target_compile_options(cr-game-recompiled PRIVATE -O2 -Wno-unused-label)\n"
+           << "    target_compile_options(cr-game-recompiled PRIVATE ${_cr_recomp_opt_gcc} -Wno-unused-label)\n"
            << "elseif(MSVC)\n"
-           << "    target_compile_options(cr-game-recompiled PRIVATE /O2 /bigobj /utf-8 /wd4102 /wd4702 /wd4146)\n"
+           << "    target_compile_options(cr-game-recompiled PRIVATE ${_cr_recomp_opt_msvc} /bigobj /utf-8 /wd4102 /wd4702 /wd4146)\n"
            << "endif()\n";
         if (!write_if_changed(fs::path(output_dir) / "CMakeLists.txt", cm.str())) {
             return false;

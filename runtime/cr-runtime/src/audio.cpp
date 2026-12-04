@@ -5,7 +5,12 @@
 #include <cstdio>
 #include <cstring>
 
+#if defined(CR_PLATFORM_PS3) || defined(__lv2ppu__)
+#include <audio/audio.h>
+#include <sys/systime.h>
+#else
 #include <SDL3/SDL.h>
+#endif
 
 namespace cr {
 
@@ -59,6 +64,49 @@ bool AudioEngine::init(bool headless, std::string& error_out) {
         return true;
     }
 
+#if defined(CR_PLATFORM_PS3) || defined(__lv2ppu__)
+    if (audioInit() != 0) {
+        error_out = "PS3 audioInit() failed";
+        return false;
+    }
+    audioPortParam params{};
+    params.numChannels = AUDIO_PORT_2CH;
+    params.numBlocks = AUDIO_BLOCK_8;
+    params.attrib = 0;
+    params.level = 1.0f;
+
+    u32 port_num = 0;
+    if (audioPortOpen(&params, &port_num) != 0) {
+        audioQuit();
+        error_out = "PS3 audioPortOpen() failed";
+        return false;
+    }
+    audioPortConfig config{};
+    if (audioGetPortConfig(port_num, &config) != 0) {
+        audioPortClose(port_num);
+        audioQuit();
+        error_out = "PS3 audioGetPortConfig() failed";
+        return false;
+    }
+    ps3_port_ = port_num;
+    ps3_port_open_ = true;
+    ps3_ring_base_ = reinterpret_cast<float*>(static_cast<uintptr_t>(config.audioDataStart));
+    ps3_read_idx_ = reinterpret_cast<volatile uint32_t*>(static_cast<uintptr_t>(config.readIndex));
+    ps3_num_blocks_ = (config.numBlocks > 0u) ? config.numBlocks : 8u;
+    ps3_write_block_ = 0;
+    ps3_stage_frames_ = 0;
+    ps3_prev_l_ = 0.0f;
+    ps3_prev_r_ = 0.0f;
+    ps3_phase_ = 0.0;
+    if (ps3_ring_base_) {
+        std::memset(ps3_ring_base_, 0, static_cast<size_t>(ps3_num_blocks_) * AUDIO_BLOCK_SAMPLES * 2u * sizeof(float));
+    }
+    audioPortStart(ps3_port_);
+    std::printf("[Audio] PS3 libaudio initialized (48000 Hz stereo float, 32->48 kHz resampler, %u blocks)\n",
+                ps3_num_blocks_);
+    initialized_ = true;
+    return true;
+#else
     if (!SDL_WasInit(SDL_INIT_AUDIO)) {
         if (!SDL_InitSubSystem(SDL_INIT_AUDIO)) {
             error_out = std::string("SDL_InitSubSystem(AUDIO) failed: ") + SDL_GetError();
@@ -85,13 +133,27 @@ bool AudioEngine::init(bool headless, std::string& error_out) {
     std::printf("[Audio] SDL3 audio stream initialized (32000 Hz stereo S16)\n");
     initialized_ = true;
     return true;
+#endif
 }
 
 void AudioEngine::shutdown() {
+#if defined(CR_PLATFORM_PS3) || defined(__lv2ppu__)
+    if (ps3_port_open_) {
+        audioPortStop(ps3_port_);
+        audioPortClose(ps3_port_);
+        audioQuit();
+        ps3_port_open_ = false;
+    }
+    ps3_ring_base_ = nullptr;
+    ps3_read_idx_ = nullptr;
+    ps3_write_block_ = 0;
+    ps3_stage_frames_ = 0;
+#else
     if (stream_) {
         SDL_DestroyAudioStream(stream_);
         stream_ = nullptr;
     }
+#endif
     initialized_ = false;
     headless_ = true;
     drc_ratio_ = 1.0f;
@@ -286,6 +348,49 @@ void AudioEngine::mix_ax_to_guest_dma(Memory& mem, uint32_t dma_va, uint32_t dma
 }
 
 void AudioEngine::submit_guest_dma(const Memory& mem, uint32_t dma_va, uint32_t dma_bytes) {
+#if defined(CR_PLATFORM_PS3) || defined(__lv2ppu__)
+    if (!initialized_ || headless_ || !ps3_port_open_ || !ps3_ring_base_) {
+        return;
+    }
+    const uint32_t total_frames = dma_bytes / 4u;
+    if (total_frames == 0u || !mem.translate_range(dma_va, static_cast<size_t>(total_frames) * 4u)) {
+        return;
+    }
+
+    // Exact 32 kHz -> 48 kHz (step = 2/3 input frame per output frame) linear stereo resampler
+    constexpr double kInvS16 = 1.0 / 32768.0;
+    constexpr double kStep = 32000.0 / 48000.0;
+    auto flush_block = [&]() {
+        if (ps3_read_idx_) {
+            const uint32_t cur_read = (*ps3_read_idx_) % ps3_num_blocks_;
+            if (ps3_write_block_ == cur_read) {
+                ps3_write_block_ = (cur_read + 1u) % ps3_num_blocks_;
+            }
+        }
+        float* dst = ps3_ring_base_ + static_cast<size_t>(ps3_write_block_) * AUDIO_BLOCK_SAMPLES * 2u;
+        std::memcpy(dst, ps3_stage_.data(), AUDIO_BLOCK_SAMPLES * 2u * sizeof(float));
+        ps3_write_block_ = (ps3_write_block_ + 1u) % ps3_num_blocks_;
+        ps3_stage_frames_ = 0;
+    };
+
+    for (uint32_t i = 0; i < total_frames; ++i) {
+        const float cur_l = static_cast<float>(static_cast<int16_t>(mem.read16(dma_va + i * 4u + 0u)) * kInvS16);
+        const float cur_r = static_cast<float>(static_cast<int16_t>(mem.read16(dma_va + i * 4u + 2u)) * kInvS16);
+        while (ps3_phase_ < 1.0) {
+            const float t = static_cast<float>(ps3_phase_);
+            ps3_stage_[ps3_stage_frames_ * 2u + 0u] = ps3_prev_l_ + (cur_l - ps3_prev_l_) * t;
+            ps3_stage_[ps3_stage_frames_ * 2u + 1u] = ps3_prev_r_ + (cur_r - ps3_prev_r_) * t;
+            ++ps3_stage_frames_;
+            if (ps3_stage_frames_ >= AUDIO_BLOCK_SAMPLES) {
+                flush_block();
+            }
+            ps3_phase_ += kStep;
+        }
+        ps3_phase_ -= 1.0;
+        ps3_prev_l_ = cur_l;
+        ps3_prev_r_ = cur_r;
+    }
+#else
     if (!initialized_ || headless_ || !stream_) {
         return;
     }
@@ -317,6 +422,7 @@ void AudioEngine::submit_guest_dma(const Memory& mem, uint32_t dma_va, uint32_t 
         }
         SDL_PutAudioStreamData(stream_, host_pcm.data(), static_cast<int>(count * sizeof(int16_t)));
     }
+#endif
 }
 
 } // namespace cr

@@ -14,9 +14,21 @@
 #include <unordered_set>
 #include <vector>
 
+#if defined(CR_PLATFORM_PS3) || defined(__lv2ppu__)
+#include <unistd.h>
+#endif
+
 namespace cr::hle {
 
 namespace {
+
+[[noreturn]] inline void host_quick_exit(int code) noexcept {
+#if defined(CR_PLATFORM_PS3) || defined(__lv2ppu__)
+    ::_exit(code);
+#else
+    std::_Exit(code);
+#endif
+}
 
 uint64_t steady_now_ns() noexcept {
     using namespace std::chrono;
@@ -287,7 +299,7 @@ void check_stop_and_exit() {
     st.shutdown();
     std::fflush(stdout);
     std::fflush(stderr);
-    std::_Exit(0);
+    host_quick_exit(0);
 }
 
 struct ScopedDepthGuard {
@@ -581,7 +593,7 @@ void hle_os_panic(PpcContext& ctx, Memory& mem) {
     RuntimeState::instance().shutdown();
     std::fflush(stdout);
     std::fflush(stderr);
-    std::_Exit(3);
+    host_quick_exit(3);
 }
 
 // Compact public-domain 5x7 ASCII bitmap font (0x20..0x7E) for clean OSInitFont/RomFont fallback
@@ -1181,10 +1193,17 @@ void hle_kpad_get_unified_wpad_status(PpcContext& ctx, Memory& mem) {
     mem.zero_bytes(uwpad, total_bytes);
 
     const InputState& in = g_session.last_input;
-    const int8_t sx = static_cast<int8_t>(std::clamp<long>(
-        std::lround(std::clamp(in.stick_x, -1.0f, 1.0f) * 100.0f), -127L, 127L));
-    const int8_t sy = static_cast<int8_t>(std::clamp<long>(
-        std::lround(std::clamp(in.stick_y, -1.0f, 1.0f) * 100.0f), -127L, 127L));
+    const auto round_stick = [](float v) -> int8_t {
+        const double scaled = static_cast<double>(std::clamp(v, -1.0f, 1.0f)) * 100.0;
+#if defined(CR_PLATFORM_PS3) || defined(__lv2ppu__)
+        const long r = ::lround(scaled);
+#else
+        const long r = std::lround(scaled);
+#endif
+        return static_cast<int8_t>(std::clamp<long>(r, -127L, 127L));
+    };
+    const int8_t sx = round_stick(in.stick_x);
+    const int8_t sy = round_stick(in.stick_y);
     const uint16_t btns = static_cast<uint16_t>(in.buttons & 0xFFFFu);
     const uint16_t acc_x = static_cast<uint16_t>(static_cast<int16_t>(in.shake ? 250 : 0));
     const uint16_t acc_y = static_cast<uint16_t>(static_cast<int16_t>(in.shake ? -300 : -100));
@@ -1235,7 +1254,7 @@ void hle_os_exit(PpcContext& ctx, Memory&) {
     RuntimeState::instance().shutdown();
     std::fflush(stdout);
     std::fflush(stderr);
-    std::_Exit(code);
+    host_quick_exit(code);
 }
 
 void sdk_trace_callback(uint32_t addr, const PpcContext& ctx) {
@@ -1343,7 +1362,12 @@ void install_r7cj01_hooks(DispatchTable& table, Memory& mem, const WiiBootImage&
     table.register_hle(0x802725E4u, &hle_noop_ret0);            // DSPAssertTask
     table.register_hle(0x80272CC8u, &hle_noop_ret0);            // __DSP_boot_task (skip physical DSP ucode boot)
     table.register_hle(0x8027CE60u, &hle_write_uart_n);         // WriteUARTN (OSReport/OSPanic console!)
-    install_nand_hooks(table, cfg.nand_dir.empty() ? "saves/R7CJ01" : cfg.nand_dir); // Host-filesystem NAND save persistence
+#if defined(CR_PLATFORM_PS3) || defined(__lv2ppu__)
+    constexpr const char* kDefaultNandDir = "/dev_hdd0/game/R7CJ01/USRDIR/saves";
+#else
+    constexpr const char* kDefaultNandDir = "saves/R7CJ01";
+#endif
+    install_nand_hooks(table, cfg.nand_dir.empty() ? kDefaultNandDir : cfg.nand_dir); // Host-filesystem NAND save persistence
     table.register_hle(0x80283C60u, &hle_sc_init);                 // SCInit
     table.register_hle(0x80285408u, &hle_sc_get_aspect_ratio);     // SCGetAspectRatio
     table.register_hle(0x802854DCu, &hle_sc_get_language);         // SCGetLanguage

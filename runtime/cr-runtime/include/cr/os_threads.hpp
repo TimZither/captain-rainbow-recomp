@@ -1,17 +1,206 @@
 #pragma once
 
 #include <atomic>
-#include <condition_variable>
 #include <cstdint>
 #include <memory>
+#include <unordered_map>
+
+#if defined(CR_PLATFORM_PS3) || defined(__lv2ppu__)
+#include <tuple>
+#include <type_traits>
+#include <ppu-lv2.h>
+#include <sys/mutex.h>
+#include <sys/cond.h>
+#include <sys/thread.h>
+#else
+#include <condition_variable>
 #include <mutex>
 #include <thread>
-#include <unordered_map>
+#endif
 
 #include "cr/memory.hpp"
 #include "cr/ppc_context.hpp"
 
 namespace cr::hle {
+
+namespace detail {
+#if defined(CR_PLATFORM_PS3) || defined(__lv2ppu__)
+class HostMutex {
+public:
+    HostMutex() {
+        sys_mutex_attr_t attr{};
+        sysMutexAttrInitialize(attr);
+        sysMutexCreate(&handle_, &attr);
+    }
+    ~HostMutex() { sysMutexDestroy(handle_); }
+    HostMutex(const HostMutex&) = delete;
+    HostMutex& operator=(const HostMutex&) = delete;
+    void lock() { sysMutexLock(handle_, 0); }
+    void unlock() { sysMutexUnlock(handle_); }
+    sys_mutex_t native_handle() const noexcept { return handle_; }
+private:
+    sys_mutex_t handle_{};
+};
+
+class HostLockGuard {
+public:
+    explicit HostLockGuard(HostMutex& m) : m_(m) { m_.lock(); }
+    ~HostLockGuard() { m_.unlock(); }
+    HostLockGuard(const HostLockGuard&) = delete;
+    HostLockGuard& operator=(const HostLockGuard&) = delete;
+private:
+    HostMutex& m_;
+};
+
+class HostUniqueLock {
+public:
+    explicit HostUniqueLock(HostMutex& m) : m_(&m), locked_(true) { m_->lock(); }
+    ~HostUniqueLock() { if (locked_) m_->unlock(); }
+    HostUniqueLock(const HostUniqueLock&) = delete;
+    HostUniqueLock& operator=(const HostUniqueLock&) = delete;
+    void unlock() {
+        if (locked_) {
+            m_->unlock();
+            locked_ = false;
+        }
+    }
+private:
+    HostMutex* m_ = nullptr;
+    bool locked_ = false;
+};
+
+class HostCondVar {
+public:
+    explicit HostCondVar(HostMutex& m) {
+        sys_cond_attr_t attr{};
+        sysCondAttrInitialize(attr);
+        sysCondCreate(&handle_, m.native_handle(), &attr);
+    }
+    ~HostCondVar() { sysCondDestroy(handle_); }
+    HostCondVar(const HostCondVar&) = delete;
+    HostCondVar& operator=(const HostCondVar&) = delete;
+    template <typename Pred>
+    void wait(HostUniqueLock&, Pred pred) {
+        while (!pred()) {
+            sysCondWait(handle_, 0);
+        }
+    }
+    void notify_all() { sysCondBroadcast(handle_); }
+private:
+    sys_cond_t handle_{};
+};
+
+class HostThread {
+public:
+    using Id = sys_ppu_thread_t;
+    HostThread() = default;
+    ~HostThread() {
+        if (joinable_) {
+            detach();
+        }
+    }
+    HostThread(const HostThread&) = delete;
+    HostThread& operator=(const HostThread&) = delete;
+    HostThread(HostThread&& o) noexcept : tid_(o.tid_), joinable_(o.joinable_) {
+        o.tid_ = 0;
+        o.joinable_ = false;
+    }
+    HostThread& operator=(HostThread&& o) noexcept {
+        if (this != &o) {
+            if (joinable_) detach();
+            tid_ = o.tid_;
+            joinable_ = o.joinable_;
+            o.tid_ = 0;
+            o.joinable_ = false;
+        }
+        return *this;
+    }
+    template <typename Fn, typename... Args>
+    static HostThread start(Fn fn, Args&&... args) {
+        struct Payload {
+            Fn fn;
+            std::tuple<std::decay_t<Args>...> args;
+        };
+        auto* p = new Payload{std::move(fn), std::make_tuple(std::forward<Args>(args)...)};
+        auto entry = [](void* raw) {
+            std::unique_ptr<Payload> up(static_cast<Payload*>(raw));
+            std::apply(up->fn, std::move(up->args));
+            sysThreadExit(0);
+        };
+        HostThread t;
+        char thread_name[] = "cr_guest";
+        if (sysThreadCreate(&t.tid_, entry, p, 1500, 0x20000, THREAD_JOINABLE, thread_name) == 0) {
+            t.joinable_ = true;
+        } else {
+            delete p;
+        }
+        return t;
+    }
+    [[nodiscard]] bool joinable() const noexcept { return joinable_; }
+    [[nodiscard]] Id get_id() const noexcept { return tid_; }
+    void join() {
+        if (joinable_) {
+            u64 ret = 0;
+            sysThreadJoin(tid_, &ret);
+            joinable_ = false;
+        }
+    }
+    void detach() {
+        if (joinable_) {
+            sysThreadDetach(tid_);
+            joinable_ = false;
+        }
+    }
+    static Id current_id() noexcept {
+        sys_ppu_thread_t id = 0;
+        sysThreadGetId(&id);
+        return id;
+    }
+private:
+    sys_ppu_thread_t tid_ = 0;
+    bool joinable_ = false;
+};
+#else
+using HostMutex = std::mutex;
+using HostLockGuard = std::lock_guard<std::mutex>;
+using HostUniqueLock = std::unique_lock<std::mutex>;
+
+class HostCondVar {
+public:
+    explicit HostCondVar(HostMutex&) {}
+    template <typename Pred>
+    void wait(HostUniqueLock& lk, Pred pred) {
+        cv_.wait(lk, std::move(pred));
+    }
+    void notify_all() { cv_.notify_all(); }
+private:
+    std::condition_variable cv_;
+};
+
+class HostThread {
+public:
+    using Id = std::thread::id;
+    HostThread() = default;
+    HostThread(HostThread&&) noexcept = default;
+    HostThread& operator=(HostThread&&) noexcept = default;
+    HostThread(const HostThread&) = delete;
+    HostThread& operator=(const HostThread&) = delete;
+    template <typename Fn, typename... Args>
+    static HostThread start(Fn&& fn, Args&&... args) {
+        HostThread t;
+        t.t_ = std::thread(std::forward<Fn>(fn), std::forward<Args>(args)...);
+        return t;
+    }
+    [[nodiscard]] bool joinable() const noexcept { return t_.joinable(); }
+    [[nodiscard]] Id get_id() const noexcept { return t_.get_id(); }
+    void join() { t_.join(); }
+    void detach() { t_.detach(); }
+    static Id current_id() noexcept { return std::this_thread::get_id(); }
+private:
+    std::thread t_;
+};
+#endif
+} // namespace detail
 
 struct ThreadExitSignal {
     uint32_t exit_val = 0;
@@ -73,7 +262,7 @@ private:
         bool host_started = false;
         bool cancelled = false;
         uint64_t ready_seq = 0;
-        std::thread host_thread;
+        detail::HostThread host_thread;
     };
 
     struct SchedulerState {
@@ -84,15 +273,15 @@ private:
         bool initialized = false;
         std::atomic<bool> shutting_down{false};
 
-        mutable std::mutex mtx;
-        std::condition_variable cv;
+        mutable detail::HostMutex mtx;
+        detail::HostCondVar cv{mtx};
         std::unordered_map<uint32_t, std::shared_ptr<GuestThread>> threads;
     };
 
     static void worker_entry(std::shared_ptr<SchedulerState> state, std::shared_ptr<GuestThread> gt);
     static void pick_next_locked(SchedulerState& st, uint32_t exclude_addr);
     static void wait_until_active_locked(SchedulerState& st,
-                                         std::unique_lock<std::mutex>& lk,
+                                         detail::HostUniqueLock& lk,
                                          const std::shared_ptr<GuestThread>& self);
     static void sync_current_thread_mem_locked(SchedulerState& st);
     static void wake_joiners_locked(SchedulerState& st, uint32_t thread_addr);

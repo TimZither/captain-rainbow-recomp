@@ -1,0 +1,86 @@
+// PlayStation 3 RSX Fragment Program: General 2-texture TEV + Bias/Scale + Alpha Compare + Fog
+// Supports multi-texture materials (diffuse + lightmap/detail/specular/mask) within NV47 instruction budget.
+
+bool gx_alpha_op(float op, float a8, float refv) {
+    if (op < 0.5) return false;
+    if (op < 1.5) return a8 < refv;
+    if (op < 2.5) return abs(a8 - refv) < 0.5;
+    if (op < 3.5) return a8 <= refv;
+    if (op < 4.5) return a8 > refv;
+    if (op < 5.5) return abs(a8 - refv) >= 0.5;
+    if (op < 6.5) return a8 >= refv;
+    return true;
+}
+
+float3 apply_gx_fog(float3 rgb, float2 zw, float4 fog_params, float4 fog_color, float4 fog_ctrl) {
+    float fog_type = fog_ctrl.x;
+    if (fog_type < 0.5) return rgb;
+    float z_hw = saturate((abs(zw.y) > 1e-6) ? (zw.x / zw.y) : 1.0);
+    float ze;
+    if (fog_ctrl.y > 0.5) {
+        ze = fog_params.x * z_hw;
+    } else {
+        float denom = fog_params.y - z_hw * fog_params.z;
+        ze = (abs(denom) > 1e-6) ? (fog_params.x / denom) : 1.0;
+    }
+    float t = saturate(ze - fog_params.w);
+    float f = 0.0;
+    if (fog_type < 2.5) {
+        f = t;
+    } else if (fog_type < 4.5) {
+        f = 1.0 - exp2(-8.0 * t);
+    } else if (fog_type < 5.5) {
+        f = 1.0 - exp2(-8.0 * t * t);
+    } else if (fog_type < 6.5) {
+        float it = 1.0 - t;
+        f = exp2(-8.0 * it);
+    } else {
+        float it = 1.0 - t;
+        f = exp2(-8.0 * it * it);
+    }
+    return lerp(rgb, fog_color.rgb, saturate(f));
+}
+
+void main(
+    float4 v_col  : COLOR0,
+    float4 v_uv01 : TEXCOORD0,
+    float2 v_zw   : TEXCOORD1,
+    uniform sampler2D tex0,
+    uniform sampler2D tex1,
+    uniform float4 u_tev_c0,     // base color register C0 / CPREV tint
+    uniform float4 u_tev_c1,     // secondary color register C1
+    uniform float4 u_konst,      // additive konst / specular color
+    uniform float4 u_mix_ctrl,   // x=use_tex0, y=use_tex1, z=tex1_mode (0=mul,1=add,2=lerp_a), w=color_scale
+    uniform float4 u_alpha_cmp,
+    uniform float4 u_alpha_aux,
+    uniform float4 u_fog_params,
+    uniform float4 u_fog_color,
+    uniform float4 u_fog_ctrl,
+    out float4 out_color : COLOR
+) {
+    float4 t0 = (u_mix_ctrl.x > 0.5) ? tex2D(tex0, v_uv01.xy) : float4(1.0, 1.0, 1.0, 1.0);
+    float4 t1 = (u_mix_ctrl.y > 0.5) ? tex2D(tex1, v_uv01.zw) : float4(1.0, 1.0, 1.0, 1.0);
+    float4 base = saturate(t0 * v_col * u_tev_c0);
+    float4 c = base;
+    if (u_mix_ctrl.y > 0.5) {
+        if (u_mix_ctrl.z < 0.5) {
+            c = saturate(base * t1);
+        } else if (u_mix_ctrl.z < 1.5) {
+            c = float4(saturate(base.rgb + t1.rgb * u_tev_c1.rgb), base.a * t1.a);
+        } else {
+            c = float4(saturate(lerp(base.rgb, t1.rgb, t1.a)), base.a);
+        }
+    }
+    c.rgb = saturate((c.rgb * u_tev_c1.rgb + u_konst.rgb) * u_mix_ctrl.w);
+    if (u_alpha_aux.y > 0.5) {
+        float a8 = floor(c.a * 255.0 + 0.5);
+        bool r0 = gx_alpha_op(u_alpha_cmp.z, a8, u_alpha_cmp.x);
+        bool r1 = gx_alpha_op(u_alpha_cmp.w, a8, u_alpha_cmp.y);
+        bool alpha_ok = (u_alpha_aux.x < 0.5) ? (r0 && r1)
+                      : ((u_alpha_aux.x < 1.5) ? (r0 || r1)
+                      : ((u_alpha_aux.x < 2.5) ? (r0 != r1) : (r0 == r1)));
+        clip(alpha_ok ? 1.0 : -1.0);
+    }
+    c.rgb = apply_gx_fog(c.rgb, v_zw, u_fog_params, u_fog_color, u_fog_ctrl);
+    out_color = c;
+}

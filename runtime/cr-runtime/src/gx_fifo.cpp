@@ -220,14 +220,16 @@ void GxFifoProcessor::reset() {
         slot = TexSlot{};
     }
     current_frame_ = FramePacket{};
-    current_frame_.vertices.reserve(131072);
-    current_frame_.draws.reserve(2048);
+    current_frame_.vertices.reserve(8192);
+    current_frame_.draws.reserve(256);
     next_frame_clear_color_[0] = 0.0f;
     next_frame_clear_color_[1] = 0.0f;
     next_frame_clear_color_[2] = 0.0f;
     next_frame_clear_color_[3] = 1.0f;
     has_next_frame_clear_color_ = false;
     tex_cache_.clear();
+    tex_cache_bytes_ = 0;
+    tex_lru_tick_ = 0;
     dynamic_tex_gen_.clear();
     frame_counter_ = 0;
     efb_copy_count_ = 0;
@@ -650,8 +652,8 @@ void GxFifoProcessor::present_frame() {
         std::memcpy(current_frame_.clear_color, next_frame_clear_color_, sizeof(next_frame_clear_color_));
     }
     draw_state_dirty_ = true;
-    if (tex_cache_.size() > 4096u) {
-        tex_cache_.clear();
+    if (tex_cache_bytes_ > max_tex_cache_bytes_) {
+        evict_cpu_tex_cache_if_needed(0u);
     }
 }
 
@@ -780,17 +782,51 @@ uint32_t GxFifoProcessor::hash_texture_ram(uint32_t guest_addr, uint16_t width, 
     return h;
 }
 
+void GxFifoProcessor::evict_cpu_tex_cache_if_needed(size_t incoming_bytes) const {
+    if (tex_cache_bytes_ + incoming_bytes <= max_tex_cache_bytes_ && tex_cache_.size() < 4096u) {
+        return;
+    }
+    // Evict least-recently-used entries down to 75% of budget to amortize scan cost
+    const size_t target_bytes = (max_tex_cache_bytes_ * 3u) / 4u;
+    std::vector<std::pair<uint64_t, TextureKey>> order;
+    order.reserve(tex_cache_.size());
+    for (const auto& [k, entry] : tex_cache_) {
+        order.emplace_back(entry.last_used, k);
+    }
+    std::sort(order.begin(), order.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
+    for (const auto& [tick, k] : order) {
+        (void)tick;
+        if (tex_cache_bytes_ + incoming_bytes <= target_bytes && tex_cache_.size() < 3072u) {
+            break;
+        }
+        if (auto it = tex_cache_.find(k); it != tex_cache_.end()) {
+            tex_cache_bytes_ -= it->second.tex.rgba8.size();
+            tex_cache_.erase(it);
+        }
+    }
+}
+
+void GxFifoProcessor::release_cpu_texture_pixels(const TextureKey& key) const noexcept {
+    if (auto it = tex_cache_.find(key); it != tex_cache_.end()) {
+        tex_cache_bytes_ -= it->second.tex.rgba8.size();
+        tex_cache_.erase(it);
+    }
+}
+
 const DecodedTexture* GxFifoProcessor::get_or_decode_texture(const TextureKey& key, uint32_t data_hash) const {
     if (const auto it = tex_cache_.find(key); it != tex_cache_.end()) {
-        if (it->second.data_hash == data_hash) {
-            return &it->second;
+        it->second.last_used = ++tex_lru_tick_;
+        if (it->second.tex.data_hash == data_hash) {
+            return &it->second.tex;
         }
+        const size_t old_sz = it->second.tex.rgba8.size();
         // Dynamic guest RAM changed (e.g., THP movie frame or OSFont dynamic glyph) -> decode in-place!
         if (decode_gx_texture(mem_, key.addr, key.width, key.height, key.format,
-                              tmem_.data(), key.tlut_off, key.tlut_fmt, it->second.rgba8)) {
-            it->second.data_hash = data_hash;
+                              tmem_.data(), key.tlut_off, key.tlut_fmt, it->second.tex.rgba8)) {
+            it->second.tex.data_hash = data_hash;
+            tex_cache_bytes_ = (tex_cache_bytes_ - old_sz) + it->second.tex.rgba8.size();
         }
-        return &it->second;
+        return &it->second.tex;
     }
     DecodedTexture tex;
     tex.width = key.width;
@@ -800,8 +836,11 @@ const DecodedTexture* GxFifoProcessor::get_or_decode_texture(const TextureKey& k
                            tmem_.data(), key.tlut_off, key.tlut_fmt, tex.rgba8)) {
         return nullptr;
     }
-    auto [it, _] = tex_cache_.emplace(key, std::move(tex));
-    return &it->second;
+    const size_t sz = tex.rgba8.size();
+    evict_cpu_tex_cache_if_needed(sz);
+    tex_cache_bytes_ += sz;
+    auto [it, _] = tex_cache_.emplace(key, CachedCpuTexture{std::move(tex), ++tex_lru_tick_});
+    return &it->second.tex;
 }
 
 void GxFifoProcessor::decode_draw_vertices(uint8_t vat, uint16_t vtx_count,

@@ -190,6 +190,9 @@ public:
     void present_frame();
 
     [[nodiscard]] const DecodedTexture* get_or_decode_texture(const TextureKey& key, uint32_t data_hash = 0u) const;
+    void release_cpu_texture_pixels(const TextureKey& key) const noexcept;
+    void set_max_tex_cache_bytes(size_t max_bytes) noexcept { max_tex_cache_bytes_ = max_bytes; }
+    [[nodiscard]] size_t tex_cache_bytes() const noexcept { return tex_cache_bytes_; }
 
     // Notify GX that guest RAM at [addr] was dynamically updated (e.g., OSFont dynamic glyph write).
     void notify_dynamic_tex_write(uint32_t addr) noexcept {
@@ -303,8 +306,17 @@ private:
     uint64_t total_draw_calls_ = 0;
     uint64_t total_triangles_ = 0;
 
+    struct CachedCpuTexture {
+        DecodedTexture tex;
+        uint64_t last_used = 0;
+    };
+    void evict_cpu_tex_cache_if_needed(size_t incoming_bytes) const;
+
     std::unordered_map<uint32_t, uint32_t> dynamic_tex_gen_;
-    mutable std::unordered_map<TextureKey, DecodedTexture, TextureKeyHash> tex_cache_;
+    mutable std::unordered_map<TextureKey, CachedCpuTexture, TextureKeyHash> tex_cache_;
+    mutable size_t tex_cache_bytes_ = 0;
+    mutable uint64_t tex_lru_tick_ = 0;
+    size_t max_tex_cache_bytes_ = 32u * 1024u * 1024u; // 32 MB LRU CPU decoded texture budget
 };
 
 } // namespace cr::gx

@@ -35,7 +35,7 @@ void OsThreadScheduler::init(Memory& mem, uint32_t main_thread_addr) {
     shutdown();
     state_ = std::make_shared<SchedulerState>();
     auto& st = *state_;
-    std::lock_guard<std::mutex> lk(st.mtx);
+    detail::HostLockGuard lk(st.mtx);
     st.mem = &mem;
     st.main_thread_addr = main_thread_addr;
     st.active_thread_addr.store(main_thread_addr, std::memory_order_release);
@@ -62,9 +62,9 @@ void OsThreadScheduler::shutdown() {
     }
     auto st_ptr = state_;
     auto& st = *st_ptr;
-    std::vector<std::thread> to_join;
+    std::vector<detail::HostThread> to_join;
     {
-        std::lock_guard<std::mutex> lk(st.mtx);
+        detail::HostLockGuard lk(st.mtx);
         if (!st.initialized) {
             return;
         }
@@ -81,7 +81,7 @@ void OsThreadScheduler::shutdown() {
         st.initialized = false;
         st.cv.notify_all();
     }
-    const auto self_id = std::this_thread::get_id();
+    const auto self_id = detail::HostThread::current_id();
     for (auto& t : to_join) {
         if (t.joinable()) {
             if (t.get_id() == self_id) {
@@ -92,7 +92,7 @@ void OsThreadScheduler::shutdown() {
         }
     }
     {
-        std::lock_guard<std::mutex> lk(st.mtx);
+        detail::HostLockGuard lk(st.mtx);
         st.threads.clear();
         st.mem = nullptr;
     }
@@ -171,7 +171,7 @@ void OsThreadScheduler::pick_next_locked(SchedulerState& st, uint32_t exclude_ad
 }
 
 void OsThreadScheduler::wait_until_active_locked(SchedulerState& st,
-                                                 std::unique_lock<std::mutex>& lk,
+                                                 detail::HostUniqueLock& lk,
                                                  const std::shared_ptr<GuestThread>& self) {
     const uint32_t my_addr = self->addr;
     st.cv.wait(lk, [&] {
@@ -194,9 +194,9 @@ bool OsThreadScheduler::create_thread(uint32_t thread_addr,
                                       int32_t priority,
                                       uint16_t attr) {
     auto& st = *state_;
-    std::thread old_host_thread;
+    detail::HostThread old_host_thread;
     {
-        std::lock_guard<std::mutex> lk(st.mtx);
+        detail::HostLockGuard lk(st.mtx);
         if (!st.mem || thread_addr == 0u || func_addr == 0u) {
             return false;
         }
@@ -213,14 +213,14 @@ bool OsThreadScheduler::create_thread(uint32_t thread_addr,
         }
     }
     if (old_host_thread.joinable()) {
-        if (old_host_thread.get_id() == std::this_thread::get_id()) {
+        if (old_host_thread.get_id() == detail::HostThread::current_id()) {
             old_host_thread.detach();
         } else {
             old_host_thread.join();
         }
     }
 
-    std::lock_guard<std::mutex> lk(st.mtx);
+    detail::HostLockGuard lk(st.mtx);
     if (!st.mem || st.shutting_down.load(std::memory_order_acquire)) {
         return false;
     }
@@ -253,7 +253,7 @@ void OsThreadScheduler::worker_entry(std::shared_ptr<SchedulerState> state, std:
     tls_thread_addr = my_addr;
 
     {
-        std::unique_lock<std::mutex> lk(st.mtx);
+        detail::HostUniqueLock lk(st.mtx);
         try {
             wait_until_active_locked(st, lk, gt);
         } catch (const ThreadExitSignal&) {
@@ -276,7 +276,7 @@ void OsThreadScheduler::worker_entry(std::shared_ptr<SchedulerState> state, std:
         retval = sig.exit_val;
     }
 
-    std::lock_guard<std::mutex> lk(st.mtx);
+    detail::HostLockGuard lk(st.mtx);
     if (st.shutting_down.load(std::memory_order_acquire) || gt->cancelled) {
         // Already cancelled/shutdown by another thread; do not clobber active_thread_addr or guest RAM.
         return;
@@ -294,7 +294,7 @@ void OsThreadScheduler::worker_entry(std::shared_ptr<SchedulerState> state, std:
 
 int32_t OsThreadScheduler::resume_thread(uint32_t thread_addr) {
     auto& st = *state_;
-    std::unique_lock<std::mutex> lk(st.mtx);
+    detail::HostUniqueLock lk(st.mtx);
     auto it = st.threads.find(thread_addr);
     if (it == st.threads.end()) {
         return 0;
@@ -311,7 +311,7 @@ int32_t OsThreadScheduler::resume_thread(uint32_t thread_addr) {
         if (st.mem) st.mem->write16(thread_addr + 0x2C8u, kOsStateReady);
         if (!gt->host_started && !gt->is_main) {
             gt->host_started = true;
-            gt->host_thread = std::thread(&OsThreadScheduler::worker_entry, state_, gt);
+            gt->host_thread = detail::HostThread::start(&OsThreadScheduler::worker_entry, state_, gt);
         }
         // Preempt if resumed thread has strictly higher priority than current
         const uint32_t my_addr = tls_thread_addr ? tls_thread_addr : st.active_thread_addr.load(std::memory_order_relaxed);
@@ -329,7 +329,7 @@ int32_t OsThreadScheduler::resume_thread(uint32_t thread_addr) {
 
 int32_t OsThreadScheduler::suspend_thread(uint32_t thread_addr) {
     auto& st = *state_;
-    std::unique_lock<std::mutex> lk(st.mtx);
+    detail::HostUniqueLock lk(st.mtx);
     auto it = st.threads.find(thread_addr);
     if (it == st.threads.end()) {
         return 0;
@@ -351,7 +351,7 @@ int32_t OsThreadScheduler::suspend_thread(uint32_t thread_addr) {
 
 void OsThreadScheduler::sleep_thread(uint32_t queue_addr) {
     auto& st = *state_;
-    std::unique_lock<std::mutex> lk(st.mtx);
+    detail::HostUniqueLock lk(st.mtx);
     const uint32_t my_addr = tls_thread_addr ? tls_thread_addr : st.active_thread_addr.load(std::memory_order_relaxed);
     auto it = st.threads.find(my_addr);
     if (it == st.threads.end()) {
@@ -368,7 +368,7 @@ void OsThreadScheduler::sleep_thread(uint32_t queue_addr) {
 
 void OsThreadScheduler::wakeup_thread(uint32_t queue_addr) {
     auto& st = *state_;
-    std::unique_lock<std::mutex> lk(st.mtx);
+    detail::HostUniqueLock lk(st.mtx);
     bool woke_higher = false;
     const uint32_t my_addr = tls_thread_addr ? tls_thread_addr : st.active_thread_addr.load(std::memory_order_relaxed);
     int32_t my_prio = 16;
@@ -402,7 +402,7 @@ void OsThreadScheduler::wakeup_thread(uint32_t queue_addr) {
 
 void OsThreadScheduler::yield_thread() {
     auto& st = *state_;
-    std::unique_lock<std::mutex> lk(st.mtx);
+    detail::HostUniqueLock lk(st.mtx);
     const uint32_t my_addr = tls_thread_addr ? tls_thread_addr : st.active_thread_addr.load(std::memory_order_relaxed);
     auto it = st.threads.find(my_addr);
     if (it == st.threads.end()) {
@@ -419,7 +419,7 @@ void OsThreadScheduler::yield_thread() {
 
 void OsThreadScheduler::yield_from_vblank() {
     auto& st = *state_;
-    std::unique_lock<std::mutex> lk(st.mtx);
+    detail::HostUniqueLock lk(st.mtx);
     const uint32_t my_addr = tls_thread_addr ? tls_thread_addr : st.active_thread_addr.load(std::memory_order_relaxed);
     auto it = st.threads.find(my_addr);
     if (it == st.threads.end()) {
@@ -461,7 +461,7 @@ void OsThreadScheduler::yield_from_vblank() {
 
 void OsThreadScheduler::dump_states() const {
     const auto& st = *state_;
-    std::lock_guard<std::mutex> lk(st.mtx);
+    detail::HostLockGuard lk(st.mtx);
     std::printf("[THREADS] active=0x%08X total=%zu:\n", st.active_thread_addr.load(std::memory_order_relaxed), st.threads.size());
     for (const auto& [addr, gt] : st.threads) {
         if (!gt) continue;
@@ -484,7 +484,7 @@ bool OsThreadScheduler::set_priority(uint32_t thread_addr, int32_t prio) {
         return false;
     }
     auto& st = *state_;
-    std::unique_lock<std::mutex> lk(st.mtx);
+    detail::HostUniqueLock lk(st.mtx);
     auto it = st.threads.find(thread_addr);
     if (it == st.threads.end()) {
         return true;
@@ -514,7 +514,7 @@ void OsThreadScheduler::exit_thread(uint32_t val) {
 
 void OsThreadScheduler::cancel_thread(uint32_t thread_addr) {
     auto& st = *state_;
-    std::unique_lock<std::mutex> lk(st.mtx);
+    detail::HostUniqueLock lk(st.mtx);
     auto it = st.threads.find(thread_addr);
     if (it != st.threads.end() && !it->second->is_main) {
         const uint32_t my_addr = tls_thread_addr ? tls_thread_addr : st.active_thread_addr.load(std::memory_order_relaxed);
@@ -535,7 +535,7 @@ void OsThreadScheduler::cancel_thread(uint32_t thread_addr) {
 
 bool OsThreadScheduler::join_thread(uint32_t thread_addr, uint32_t* val_out) {
     auto& st = *state_;
-    std::unique_lock<std::mutex> lk(st.mtx);
+    detail::HostUniqueLock lk(st.mtx);
     const uint32_t my_addr = tls_thread_addr ? tls_thread_addr : st.active_thread_addr.load(std::memory_order_relaxed);
     if (thread_addr == my_addr) {
         return false;

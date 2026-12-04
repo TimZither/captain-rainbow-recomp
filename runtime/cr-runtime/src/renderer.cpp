@@ -8,10 +8,14 @@
 #include <cstdio>
 #include <cstring>
 #include <fstream>
-#include <thread>
 #include <vector>
 
+#if defined(CR_PLATFORM_PS3) || defined(__lv2ppu__)
+#include "cr/input_ps3.hpp"
+#else
+#include <thread>
 #include <SDL3/SDL.h>
+#endif
 
 namespace cr {
 
@@ -409,10 +413,10 @@ inline void apply_gx_fog(const gx::DrawCall& dc, float z_hw, float src[4]) noexc
     float f = 0.0f;
     switch (dc.fog_type) {
         case 2u: f = t; break;
-        case 4u: f = 1.0f - std::exp2(-8.0f * t); break;
-        case 5u: f = 1.0f - std::exp2(-8.0f * t * t); break;
-        case 6u: { const float it = 1.0f - t; f = std::exp2(-8.0f * it); break; }
-        case 7u: { const float it = 1.0f - t; f = std::exp2(-8.0f * it * it); break; }
+        case 4u: f = 1.0f - std::pow(2.0f, -8.0f * t); break;
+        case 5u: f = 1.0f - std::pow(2.0f, -8.0f * t * t); break;
+        case 6u: { const float it = 1.0f - t; f = std::pow(2.0f, -8.0f * it); break; }
+        case 7u: { const float it = 1.0f - t; f = std::pow(2.0f, -8.0f * it * it); break; }
         default: return;
     }
     f = std::clamp(f, 0.0f, 1.0f);
@@ -606,6 +610,9 @@ GxRenderer::~GxRenderer() {
 }
 
 void GxRenderer::start_worker_pool(uint32_t num_threads) {
+#if defined(CR_PLATFORM_PS3) || defined(__lv2ppu__)
+    (void)num_threads;
+#else
     stop_worker_pool();
     if (num_threads <= 1u) return;
     pool_stop_ = false;
@@ -638,9 +645,11 @@ void GxRenderer::start_worker_pool(uint32_t num_threads) {
             }
         });
     }
+#endif
 }
 
 void GxRenderer::stop_worker_pool() {
+#if !defined(CR_PLATFORM_PS3) && !defined(__lv2ppu__)
     if (pool_threads_.empty()) return;
     {
         std::lock_guard<std::mutex> lk(pool_mtx_);
@@ -651,6 +660,7 @@ void GxRenderer::stop_worker_pool() {
         if (t.joinable()) t.join();
     }
     pool_threads_.clear();
+#endif
 }
 
 bool GxRenderer::init(const RendererConfig& cfg, std::string& error_out) {
@@ -663,6 +673,29 @@ bool GxRenderer::init(const RendererConfig& cfg, std::string& error_out) {
     efb_w_ = 640u * scale;
     efb_h_ = 528u * scale;
 
+#if defined(CR_PLATFORM_PS3) || defined(__lv2ppu__)
+    if (!cfg_.headless) {
+        ps3_input_ = std::make_unique<Ps3Input>();
+        ps3_input_->init();
+    }
+    if (cfg_.use_gpu) {
+        if (auto candidate = create_rsx_gpu_backend()) {
+            std::string gerr;
+            if (candidate->init(nullptr, fb_w_, fb_h_, scale, cfg_.widescreen, gerr)) {
+                gpu_ = std::move(candidate);
+                initialized_ = true;
+                return true;
+            }
+            std::fprintf(stderr, "[GxRenderer] RSX init failed (%s), falling back to software rasterizer\n", gerr.c_str());
+        }
+    }
+    color_buf_.assign(static_cast<size_t>(fb_w_) * fb_h_ * 4u, 0);
+    sw_color_buf_.assign(static_cast<size_t>(efb_w_) * efb_h_ * 4u, 0);
+    depth_buf_.assign(static_cast<size_t>(efb_w_) * efb_h_, 1.0f);
+    std::printf("[GxRenderer] PS3 software fallback initialized (%ux%u, scale=%ux)\n", fb_w_, fb_h_, scale);
+    initialized_ = true;
+    return true;
+#else
     if (!cfg_.headless) {
         if (!SDL_Init(SDL_INIT_VIDEO | SDL_INIT_GAMEPAD)) {
             error_out = std::string("SDL_Init(VIDEO|GAMEPAD) failed: ") + SDL_GetError();
@@ -746,6 +779,7 @@ bool GxRenderer::init(const RendererConfig& cfg, std::string& error_out) {
 
     initialized_ = true;
     return true;
+#endif
 }
 
 void GxRenderer::shutdown() {
@@ -755,6 +789,12 @@ void GxRenderer::shutdown() {
         gpu_->shutdown();
         gpu_.reset();
     }
+#if defined(CR_PLATFORM_PS3) || defined(__lv2ppu__)
+    if (ps3_input_) {
+        ps3_input_->shutdown();
+        ps3_input_.reset();
+    }
+#else
     if (gamepad_) {
         SDL_CloseGamepad(gamepad_);
         gamepad_ = nullptr;
@@ -775,6 +815,7 @@ void GxRenderer::shutdown() {
         SDL_QuitSubSystem(SDL_INIT_VIDEO | SDL_INIT_GAMEPAD);
         sdl_video_inited_ = false;
     }
+#endif
     initialized_ = false;
 }
 
@@ -798,6 +839,7 @@ void GxRenderer::run_software_pass(size_t draw_begin, size_t draw_end) {
     }
     cur_draw_begin_ = draw_begin;
     cur_draw_end_ = draw_end;
+#if !defined(CR_PLATFORM_PS3) && !defined(__lv2ppu__)
     if (!pool_threads_.empty()) {
         const uint32_t total_threads = static_cast<uint32_t>(pool_threads_.size()) + 1u;
         const int rows_per_band = static_cast<int>((efb_h_ + total_threads - 1u) / total_threads);
@@ -812,7 +854,9 @@ void GxRenderer::run_software_pass(size_t draw_begin, size_t draw_end) {
             std::unique_lock<std::mutex> lk(pool_mtx_);
             pool_done_cv_.wait(lk, [&]() { return pool_active_ == 0u; });
         }
-    } else {
+    } else
+#endif
+    {
         render_software_band(0, static_cast<int>(efb_h_));
     }
 }
@@ -1079,6 +1123,12 @@ void GxRenderer::rasterize_draw(const gx::DrawVertex* verts,
 }
 
 bool GxRenderer::poll_sdl_events() {
+#if defined(CR_PLATFORM_PS3) || defined(__lv2ppu__)
+    if (ps3_input_) {
+        return ps3_input_->poll(input_);
+    }
+    return true;
+#else
     SDL_Event ev;
     while (SDL_PollEvent(&ev)) {
         if (ev.type == SDL_EVENT_QUIT) {
@@ -1103,6 +1153,7 @@ bool GxRenderer::poll_sdl_events() {
     }
     update_input_from_sdl();
     return true;
+#endif
 }
 
 bool GxRenderer::render_and_present(const gx::FramePacket& frame, const gx::GxFifoProcessor& gx) {
@@ -1125,11 +1176,17 @@ bool GxRenderer::render_and_present(const gx::FramePacket& frame, const gx::GxFi
     }
     const auto t_start = std::chrono::steady_clock::now();
 
-    // Hardware SDL3 GPU path (Metal on macOS): < 1 ms per HD/4K frame!
+    // Hardware GPU path (SDL3 Metal/Vulkan/D3D12 on desktop, RSX on PS3)
     if (gpu_) {
+#if defined(CR_PLATFORM_PS3) || defined(__lv2ppu__)
+        if (!cfg_.headless && !poll_sdl_events()) {
+            return false;
+        }
+#else
         if (!cfg_.headless && window_ && !poll_sdl_events()) {
             return false;
         }
+#endif
         const bool ok = gpu_->render_frame(frame, gx, want_readback ? &color_buf_ : nullptr);
         if (ok && want_dump && save_ppm(dump_target)) {
             std::printf("[GxRenderer] Saved GPU frame %u screenshot to %s (%zu batched draws, %zu tris, %ux%u)\n",
@@ -1201,6 +1258,7 @@ bool GxRenderer::render_and_present(const gx::FramePacket& frame, const gx::GxFi
         }
     }
 
+#if !defined(CR_PLATFORM_PS3) && !defined(__lv2ppu__)
     if (!cfg_.headless && sdl_renderer_ && sdl_texture_) {
         if (!poll_sdl_events()) {
             return false;
@@ -1224,6 +1282,7 @@ bool GxRenderer::render_and_present(const gx::FramePacket& frame, const gx::GxFi
         SDL_RenderTexture(sdl_renderer_, sdl_texture_, &src_rect, &dst_rect);
         SDL_RenderPresent(sdl_renderer_);
     }
+#endif
 
     const auto t_end = std::chrono::steady_clock::now();
     last_render_ms_ = std::chrono::duration<double, std::milli>(t_end - t_start).count();
@@ -1231,6 +1290,11 @@ bool GxRenderer::render_and_present(const gx::FramePacket& frame, const gx::GxFi
 }
 
 void GxRenderer::update_input_from_sdl() {
+#if defined(CR_PLATFORM_PS3) || defined(__lv2ppu__)
+    if (ps3_input_) {
+        (void)ps3_input_->poll(input_);
+    }
+#else
     InputState st;
     const bool* keys = SDL_GetKeyboardState(nullptr);
     if (keys) {
@@ -1328,6 +1392,7 @@ void GxRenderer::update_input_from_sdl() {
 
     st.ir_valid = true;
     input_ = st;
+#endif
 }
 
 const char* GxRenderer::backend_name() const noexcept {

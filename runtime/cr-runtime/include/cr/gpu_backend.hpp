@@ -32,4 +32,8 @@ public:
 // returns nullptr if unavailable so caller falls back to the multi-threaded software rasterizer).
 std::unique_ptr<GpuBackend> create_sdl_gpu_backend();
 
+// Creates the PlayStation 3 RSX (PSL1GHT libgcm/rsx + Cg microcode) hardware GPU backend.
+// Returns nullptr on non-PS3 targets.
+std::unique_ptr<GpuBackend> create_rsx_gpu_backend();
+
 } // namespace cr

@@ -6,11 +6,11 @@
 #include <filesystem>
 #include <fstream>
 #include <memory>
-#include <mutex>
 #include <unordered_map>
 #include <vector>
 
 #include "cr/hle.hpp"
+#include "cr/os_threads.hpp"
 
 namespace cr::hle {
 
@@ -36,7 +36,7 @@ struct OpenNandFile {
 };
 
 struct NandState {
-    std::mutex mtx;
+    detail::HostMutex mtx;
     fs::path save_root;
     std::string cwd = kWiiHomeDir;
     int32_t next_fd = 1;
@@ -46,6 +46,25 @@ struct NandState {
 NandState& nand_state() {
     static NandState st;
     return st;
+}
+
+bool copy_file_bytes(const fs::path& src, const fs::path& dst) {
+    std::ifstream in(src, std::ios::binary);
+    if (!in.is_open()) {
+        return false;
+    }
+    std::ofstream out(dst, std::ios::binary | std::ios::trunc);
+    if (!out.is_open()) {
+        return false;
+    }
+    char buf[4096];
+    while (in.read(buf, sizeof(buf)) || in.gcount() > 0) {
+        out.write(buf, in.gcount());
+        if (!out) {
+            return false;
+        }
+    }
+    return !in.bad() && out.good();
 }
 
 // Resolve a Wii NAND path relative to st.cwd into a clean path strictly inside st.save_root.
@@ -101,7 +120,7 @@ void write_guest_cstring(Memory& mem, uint32_t dst, const std::string& s) {
 
 void hle_nand_init(PpcContext& ctx, Memory& mem) {
     auto& st = nand_state();
-    std::lock_guard<std::mutex> lk(st.mtx);
+    detail::HostLockGuard lk(st.mtx);
     std::error_code ec;
     fs::create_directories(st.save_root, ec);
     // Mark NAND initialized in RVL SDK state globals
@@ -121,7 +140,7 @@ void hle_nand_get_home_dir(PpcContext& ctx, Memory& mem) {
 
 void hle_nand_change_dir(PpcContext& ctx, Memory& mem) {
     auto& st = nand_state();
-    std::lock_guard<std::mutex> lk(st.mtx);
+    detail::HostLockGuard lk(st.mtx);
     const std::string raw = read_guest_cstring(mem, ctx.r[3]);
     if (raw.empty()) {
         ctx.r[3] = static_cast<uint32_t>(kNandResultInvalid);
@@ -177,7 +196,7 @@ void hle_nand_get_available_area(PpcContext& ctx, Memory& mem) {
 void hle_nand_create(PpcContext& ctx, Memory& mem) {
     // s32 NANDCreate(const char* path, u8 perm, u8 attr)
     auto& st = nand_state();
-    std::lock_guard<std::mutex> lk(st.mtx);
+    detail::HostLockGuard lk(st.mtx);
     const std::string path = read_guest_cstring(mem, ctx.r[3]);
     const fs::path hp = resolve_nand_path_locked(st, path);
     if (hp.empty()) {
@@ -205,7 +224,7 @@ void hle_nand_create(PpcContext& ctx, Memory& mem) {
 void hle_nand_delete(PpcContext& ctx, Memory& mem) {
     // s32 NANDDelete(const char* path)
     auto& st = nand_state();
-    std::lock_guard<std::mutex> lk(st.mtx);
+    detail::HostLockGuard lk(st.mtx);
     const std::string path = read_guest_cstring(mem, ctx.r[3]);
     const fs::path hp = resolve_nand_path_locked(st, path);
     if (hp.empty()) {
@@ -227,7 +246,7 @@ void hle_nand_delete(PpcContext& ctx, Memory& mem) {
 void hle_nand_safe_open(PpcContext& ctx, Memory& mem) {
     // s32 NANDSafeOpen(const char* path, NANDFileInfo* info, u8 accType, void* buf, u32 length)
     auto& st = nand_state();
-    std::lock_guard<std::mutex> lk(st.mtx);
+    detail::HostLockGuard lk(st.mtx);
     const std::string path = read_guest_cstring(mem, ctx.r[3]);
     const uint32_t info_ptr = ctx.r[4];
     const uint8_t acc = static_cast<uint8_t>(ctx.r[5] & 0xFFu);
@@ -259,8 +278,7 @@ void hle_nand_safe_open(PpcContext& ctx, Memory& mem) {
         f->active_path = hp;
         f->active_path += ".tmp_" + std::to_string(tmp_id);
         f->staged = true;
-        fs::copy_file(hp, f->active_path, fs::copy_options::overwrite_existing, ec);
-        if (ec) {
+        if (!copy_file_bytes(hp, f->active_path)) {
             ctx.r[3] = static_cast<uint32_t>(kNandResultAccess);
             return;
         }
@@ -288,7 +306,7 @@ void hle_nand_safe_open(PpcContext& ctx, Memory& mem) {
 void hle_nand_read(PpcContext& ctx, Memory& mem) {
     // s32 NANDRead(NANDFileInfo* info, void* buf, u32 length)
     auto& st = nand_state();
-    std::lock_guard<std::mutex> lk(st.mtx);
+    detail::HostLockGuard lk(st.mtx);
     const uint32_t info_ptr = ctx.r[3];
     const uint32_t buf_ptr = ctx.r[4];
     const uint32_t len = ctx.r[5];
@@ -337,7 +355,7 @@ void hle_nand_read(PpcContext& ctx, Memory& mem) {
 void hle_nand_write(PpcContext& ctx, Memory& mem) {
     // s32 NANDWrite(NANDFileInfo* info, const void* buf, u32 length)
     auto& st = nand_state();
-    std::lock_guard<std::mutex> lk(st.mtx);
+    detail::HostLockGuard lk(st.mtx);
     const uint32_t info_ptr = ctx.r[3];
     const uint32_t buf_ptr = ctx.r[4];
     const uint32_t len = ctx.r[5];
@@ -380,7 +398,7 @@ void hle_nand_write(PpcContext& ctx, Memory& mem) {
 void hle_nand_get_length(PpcContext& ctx, Memory& mem) {
     // s32 NANDGetLength(NANDFileInfo* info, u32* length)
     auto& st = nand_state();
-    std::lock_guard<std::mutex> lk(st.mtx);
+    detail::HostLockGuard lk(st.mtx);
     const uint32_t info_ptr = ctx.r[3];
     const uint32_t out_ptr = ctx.r[4];
     if (info_ptr == 0u) {
@@ -408,7 +426,7 @@ void hle_nand_get_length(PpcContext& ctx, Memory& mem) {
 
 void close_nand_file(PpcContext& ctx, Memory& mem, bool commit) {
     auto& st = nand_state();
-    std::lock_guard<std::mutex> lk(st.mtx);
+    detail::HostLockGuard lk(st.mtx);
     const uint32_t info_ptr = ctx.r[3];
     if (info_ptr == 0u) {
         ctx.r[3] = static_cast<uint32_t>(kNandResultInvalid);
@@ -431,11 +449,10 @@ void close_nand_file(PpcContext& ctx, Memory& mem, bool commit) {
                 fs::rename(file.active_path, file.host_path, ec);
                 if (ec) {
                     // Fallback copy+remove across filesystems if rename fails
-                    ec.clear();
-                    fs::copy_file(file.active_path, file.host_path, fs::copy_options::overwrite_existing, ec);
+                    const bool copied = copy_file_bytes(file.active_path, file.host_path);
                     std::error_code rm_ec;
                     fs::remove(file.active_path, rm_ec);
-                    if (ec) {
+                    if (!copied) {
                         res = kNandResultAccess;
                     }
                 }
@@ -461,7 +478,7 @@ void hle_nand_safe_cancel(PpcContext& ctx, Memory& mem) {
 
 void shutdown_nand() {
     auto& st = nand_state();
-    std::lock_guard<std::mutex> lk(st.mtx);
+    detail::HostLockGuard lk(st.mtx);
     for (auto& [fd, file] : st.files) {
         if (!file) continue;
         file->stream.flush();
@@ -477,7 +494,7 @@ void shutdown_nand() {
 void install_nand_hooks(DispatchTable& table, const std::string& save_root) {
     shutdown_nand();
     auto& st = nand_state();
-    std::lock_guard<std::mutex> lk(st.mtx);
+    detail::HostLockGuard lk(st.mtx);
     st.save_root = save_root.empty() ? fs::path("saves/R7CJ01") : fs::path(save_root);
     st.cwd = kWiiHomeDir;
     st.next_fd = 1;

@@ -1,3 +1,96 @@
+if(CR_PLATFORM_PS3)
+    add_library(cr-runtime STATIC
+        src/memory.cpp
+        src/dispatch.cpp
+        src/wii_loader.cpp
+        src/gx_texture.cpp
+        src/gx_fifo.cpp
+        src/gpu_rsx.cpp
+        src/input_ps3.cpp
+        src/renderer.cpp
+        src/audio.cpp
+        src/os_threads.cpp
+        src/hle_nand.cpp
+        src/hle_boot.cpp
+    )
+
+    target_include_directories(cr-runtime
+        PUBLIC
+            "${CMAKE_CURRENT_SOURCE_DIR}/include"
+    )
+    target_compile_definitions(cr-runtime PUBLIC CR_PLATFORM_PS3=1)
+
+    # Compile specialized RSX Cg shaders (.vcg / .fcg -> .vpo / .fpo -> cr_gx_rsx_shaders.hpp)
+    find_program(CR_CGCOMP_EXECUTABLE NAMES cgcomp
+        HINTS "${PS3DEV}/bin" "$ENV{PS3DEV}/bin")
+    if(CR_CGCOMP_EXECUTABLE)
+        set(CR_RSX_SHADER_OUT_DIR "${CMAKE_CURRENT_BINARY_DIR}/generated_rsx_shaders")
+        file(MAKE_DIRECTORY "${CR_RSX_SHADER_OUT_DIR}")
+        set(CR_RSX_SHADER_SRC_DIR "${CMAKE_CURRENT_SOURCE_DIR}/shaders/ps3")
+        set(CR_RSX_VERT_VPO     "${CR_RSX_SHADER_OUT_DIR}/gx_rsx.vpo")
+        set(CR_RSX_PASS_FPO     "${CR_RSX_SHADER_OUT_DIR}/gx_pass_color.fpo")
+        set(CR_RSX_MOD_TEX0_FPO "${CR_RSX_SHADER_OUT_DIR}/gx_mod_tex0.fpo")
+        set(CR_RSX_NW4R_2S_FPO  "${CR_RSX_SHADER_OUT_DIR}/gx_nw4r_2stage.fpo")
+        set(CR_RSX_MULTI_FPO    "${CR_RSX_SHADER_OUT_DIR}/gx_tev_multi.fpo")
+        set(CR_RSX_HPP          "${CR_RSX_SHADER_OUT_DIR}/cr_gx_rsx_shaders.hpp")
+
+        set(_cr_cgcomp_env "")
+        if(EXISTS "${PS3DEV}/lib/libCg.so")
+            set(_cr_cgcomp_env "${CMAKE_COMMAND}" -E env "LD_LIBRARY_PATH=${PS3DEV}/lib:$ENV{LD_LIBRARY_PATH}")
+        endif()
+
+        add_custom_command(
+            OUTPUT "${CR_RSX_VERT_VPO}" "${CR_RSX_PASS_FPO}" "${CR_RSX_MOD_TEX0_FPO}"
+                   "${CR_RSX_NW4R_2S_FPO}" "${CR_RSX_MULTI_FPO}" "${CR_RSX_HPP}"
+            COMMAND ${_cr_cgcomp_env} "${CR_CGCOMP_EXECUTABLE}" -v "${CR_RSX_SHADER_SRC_DIR}/gx_rsx.vcg"        "${CR_RSX_VERT_VPO}"
+            COMMAND ${_cr_cgcomp_env} "${CR_CGCOMP_EXECUTABLE}" -f "${CR_RSX_SHADER_SRC_DIR}/gx_pass_color.fcg" "${CR_RSX_PASS_FPO}"
+            COMMAND ${_cr_cgcomp_env} "${CR_CGCOMP_EXECUTABLE}" -f "${CR_RSX_SHADER_SRC_DIR}/gx_mod_tex0.fcg"   "${CR_RSX_MOD_TEX0_FPO}"
+            COMMAND ${_cr_cgcomp_env} "${CR_CGCOMP_EXECUTABLE}" -f "${CR_RSX_SHADER_SRC_DIR}/gx_nw4r_2stage.fcg" "${CR_RSX_NW4R_2S_FPO}"
+            COMMAND ${_cr_cgcomp_env} "${CR_CGCOMP_EXECUTABLE}" -f "${CR_RSX_SHADER_SRC_DIR}/gx_tev_multi.fcg"  "${CR_RSX_MULTI_FPO}"
+            COMMAND "${CMAKE_COMMAND}"
+                "-DOUT_HPP=${CR_RSX_HPP}"
+                "-DVERT_VPO=${CR_RSX_VERT_VPO}"
+                "-DPASS_FPO=${CR_RSX_PASS_FPO}"
+                "-DMOD_TEX0_FPO=${CR_RSX_MOD_TEX0_FPO}"
+                "-DNW4R_2S_FPO=${CR_RSX_NW4R_2S_FPO}"
+                "-DMULTI_FPO=${CR_RSX_MULTI_FPO}"
+                -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/ps3_bin2hpp.cmake"
+            DEPENDS
+                "${CR_RSX_SHADER_SRC_DIR}/gx_rsx.vcg"
+                "${CR_RSX_SHADER_SRC_DIR}/gx_pass_color.fcg"
+                "${CR_RSX_SHADER_SRC_DIR}/gx_mod_tex0.fcg"
+                "${CR_RSX_SHADER_SRC_DIR}/gx_nw4r_2stage.fcg"
+                "${CR_RSX_SHADER_SRC_DIR}/gx_tev_multi.fcg"
+                "${CMAKE_CURRENT_SOURCE_DIR}/cmake/ps3_bin2hpp.cmake"
+            COMMENT "[cr-runtime] Compiling Wii GX TEV shaders to PS3 RSX Cg microcode"
+            VERBATIM
+        )
+        add_custom_target(cr-gx-rsx-shaders DEPENDS "${CR_RSX_HPP}")
+        add_dependencies(cr-runtime cr-gx-rsx-shaders)
+        target_include_directories(cr-runtime PRIVATE "${CR_RSX_SHADER_OUT_DIR}")
+        target_compile_definitions(cr-runtime PRIVATE CR_HAS_RSX_SHADERS=1)
+    else()
+        message(WARNING
+            "[cr-runtime] PSL1GHT cgcomp was not found; RSX Cg shaders are disabled. "
+            "Ensure PS3DEV/bin/cgcomp is installed.")
+    endif()
+
+    target_link_libraries(cr-runtime
+        PUBLIC
+            rsx
+            gcm_sys
+            audio
+            io
+            sysutil
+            sysmodule
+            rt
+            lv2
+            m
+    )
+    target_compile_features(cr-runtime PUBLIC cxx_std_20)
+    return()
+endif()
+
 find_package(Threads REQUIRED)
 find_package(SDL3 QUIET)
 

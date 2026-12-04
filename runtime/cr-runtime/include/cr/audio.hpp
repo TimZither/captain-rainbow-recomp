@@ -1,11 +1,14 @@
 #pragma once
 
+#include <array>
 #include <cstdint>
 #include <string>
 
 #include "cr/memory.hpp"
 
+#if !defined(CR_PLATFORM_PS3) && !defined(__lv2ppu__)
 struct SDL_AudioStream;
+#endif
 
 namespace cr {
 
@@ -34,7 +37,21 @@ public:
 private:
     bool headless_ = true;
     bool initialized_ = false;
+#if defined(CR_PLATFORM_PS3) || defined(__lv2ppu__)
+    uint32_t ps3_port_ = 0;
+    bool ps3_port_open_ = false;
+    float* ps3_ring_base_ = nullptr;
+    volatile uint32_t* ps3_read_idx_ = nullptr;
+    uint32_t ps3_num_blocks_ = 8;
+    uint32_t ps3_write_block_ = 0;
+    std::array<float, 256u * 2u> ps3_stage_{};
+    uint32_t ps3_stage_frames_ = 0;
+    float ps3_prev_l_ = 0.0f;
+    float ps3_prev_r_ = 0.0f;
+    double ps3_phase_ = 0.0;
+#else
     SDL_AudioStream* stream_ = nullptr;
+#endif
     float drc_ratio_ = 1.0f;
     uint64_t total_frames_ = 0;
     uint32_t last_active_voices_ = 0;

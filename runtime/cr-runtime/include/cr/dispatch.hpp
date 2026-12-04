@@ -30,23 +30,29 @@ public:
         const uint32_t off = addr - dense_start_;
         if (off < dense_len_ && (off & 3u) == 0u) [[likely]] {
             const size_t idx = off >> 2u;
-            if (RecompFn h = hle_dense_ptr_[idx]) {
-                return h;
+            if (hle_bits_ptr_ && ((hle_bits_ptr_[idx >> 6u] >> (idx & 63u)) & 1ull) != 0ull) [[unlikely]] {
+                if (RecompFn h = lookup_hle_sparse(addr)) {
+                    return h;
+                }
             }
-            if (RecompFn fn = dense_ptr_[idx]) {
-                return fn;
+            const uint16_t fid = dense_idx_ptr_[idx];
+            if (fid != 0u) [[likely]] {
+                return fn_table_ptr_[fid - 1u];
             }
         }
         return lookup_sparse(addr);
     }
 
     [[nodiscard]] inline RecompFn lookup_hle(uint32_t addr) const noexcept {
-        const uint32_t off = addr - dense_start_;
-        if (off < dense_len_ && (off & 3u) == 0u) [[likely]] {
-            return hle_dense_ptr_[off >> 2u];
-        }
         if (hle_sparse_.empty()) [[likely]] {
             return nullptr;
+        }
+        const uint32_t off = addr - dense_start_;
+        if (off < dense_len_ && (off & 3u) == 0u) [[likely]] {
+            const size_t idx = off >> 2u;
+            if (((hle_bits_ptr_[idx >> 6u] >> (idx & 63u)) & 1ull) == 0ull) [[likely]] {
+                return nullptr;
+            }
         }
         return lookup_hle_sparse(addr);
     }
@@ -65,7 +71,13 @@ public:
         fatal_unresolved(addr, ctx.lr);
     }
 
-    static inline DispatchTable& global() noexcept;
+    [[nodiscard]] size_t memory_bytes() const noexcept {
+        return dense_idx_.capacity() * sizeof(uint16_t) +
+               fn_table_.capacity() * sizeof(RecompFn) +
+               hle_bits_.capacity() * sizeof(uint64_t);
+    }
+
+    static DispatchTable& global() noexcept;
 
 private:
     [[nodiscard]] RecompFn lookup_sparse(uint32_t addr) const noexcept;
@@ -75,10 +87,14 @@ private:
     uint32_t dense_start_ = 0;
     uint32_t dense_end_ = 0;
     uint32_t dense_len_ = 0;
-    RecompFn* dense_ptr_ = nullptr;
-    RecompFn* hle_dense_ptr_ = nullptr;
-    std::vector<RecompFn> dense_;
-    std::vector<RecompFn> hle_dense_;
+    // Compact 16-bit function index table (2 B/slot instead of 16 B/slot -> ~7.6x smaller RSS!)
+    std::vector<uint16_t> dense_idx_;
+    std::vector<RecompFn> fn_table_;
+    // 1-bit-per-slot HLE presence bitset (~120 KB vs 7.6 MB pointer array)
+    std::vector<uint64_t> hle_bits_;
+    const uint16_t* dense_idx_ptr_ = nullptr;
+    const RecompFn* fn_table_ptr_ = nullptr;
+    const uint64_t* hle_bits_ptr_ = nullptr;
     std::unordered_map<uint32_t, RecompFn> sparse_;
     std::unordered_map<uint32_t, RecompFn> hle_sparse_;
     TraceFn trace_fn_ = nullptr;
@@ -91,7 +107,11 @@ inline DispatchTable& DispatchTable::global() noexcept {
 }
 
 inline void dispatch_indirect(PpcContext& ctx, Memory& mem, uint32_t addr) {
-    DispatchTable::global().call(ctx, mem, addr);
+    g_dispatch_table.call(ctx, mem, addr);
 }
+
+// Single-branch out-of-line function prologue combining optional call tracing and HLE hook interception.
+// Kept out-of-line so 15,000+ lifted functions emit a single compact call instead of duplicating checks.
+bool dispatch_prologue(uint32_t addr, PpcContext& ctx, Memory& mem);
 
 } // namespace cr

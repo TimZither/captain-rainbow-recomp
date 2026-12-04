@@ -171,3 +171,38 @@ python3 scripts/validate.py --build-dir build/linux --data /path/to/extracted/DA
 - `tests/ppc_tests/` — Unit test suite verifying PowerPC ALU, branch, floating-point, Paired-Single, GX, audio, NAND, case-insensitive loader, and Vulkan GPU TEV semantics.
 - `tests/gx_diff_tests/` — Deterministic GPU vs. Software differential visual validation harness (PSNR/MAE metrics & amplified diff PPMs).
 - `scripts/validate.py` — Autonomous validation orchestrator CLI (toolchain, SPIR-V, strict warnings, unit tests, GPU-vs-SW visual diff, synthetic E2E recompilation, and optional real-game headless regression).
+
+---
+
+## Low-RAM & Compact Codegen Options
+
+The runtime is designed for minimal resident memory with zero accuracy loss:
+- **Demand-paged Wii RAM (`Memory`):** MEM1 (24 MB) and MEM2 (64 MB) are backed by demand-paged virtual allocations (`mmap`/`VirtualAlloc`), so untouched guest pages consume zero physical RAM.
+- **Compact Indirect Dispatch (`DispatchTable`):** Uses a 16-bit function index table + 1-bit HLE presence bitset (~2.1 MB vs. 15.2 MB previously) and a single out-of-line `cr::dispatch_prologue()` call per lifted function.
+- **Byte-Budget LRU Texture Caches + Post-Upload Pixel Release:** CPU-side RGBA8 decoded textures are capped at 32 MB LRU and released immediately after GPU staging; GPU texture caches enforce a 64 MB LRU budget.
+- **Compact Codegen (`-DCR_COMPACT_CODEGEN=ON`):** Pass `-DCR_COMPACT_CODEGEN=ON` to CMake to compile the lifted `recomp_unit_*.cpp` shards with `-Os` (`/O1` on MSVC), shrinking the `.text` segment significantly on memory-constrained targets.
+
+---
+
+## PlayStation 3 (PSL1GHT / RSX) Cross-Compilation (Experimental)
+
+The repository includes a complete **PlayStation 3** backend targeting [`ps3dev/ps3toolchain`](https://github.com/ps3dev/ps3toolchain) and [`ps3dev/PSL1GHT`](https://github.com/ps3dev/PSL1GHT):
+- **Toolchain:** [`cmake/ps3-psl1ght.cmake`](cmake/ps3-psl1ght.cmake) (`-mcpu=cell -maltivec -D__lv2ppu__ -DCR_PLATFORM_PS3=1`, native Big-Endian Wii RAM loads/stores with zero byte-swapping, and `-Os` compact codegen enabled automatically).
+- **RSX GPU Backend & Cg Shaders:** [`runtime/cr-runtime/src/gpu_rsx.cpp`](runtime/cr-runtime/src/gpu_rsx.cpp) + specialized NV47 Cg TEV shaders under [`runtime/cr-runtime/shaders/ps3/`](runtime/cr-runtime/shaders/ps3/) (`gx_rsx.vcg`, `gx_pass_color.fcg`, `gx_mod_tex0.fcg`, `gx_nw4r_2stage.fcg`, `gx_tev_multi.fcg`) compiled via `cgcomp`.
+- **PS3 Platform Shims:** `libaudio` 48 kHz stereo float output with exact 32→48 kHz resampler (`audio.cpp`), DualShock 3 / Sixaxis `ioPad` + XMB exit hook (`input_ps3.cpp`), and cooperative `sysThread`/`sysMutex`/`sysCond` Wii `OSThread` scheduling (`os_threads.cpp`).
+
+### Building `EBOOT.BIN` with PSL1GHT
+1. First lift `main.dol` on your host PC using `cr-recomp`:
+   ```bash
+   ./build/linux/tools/cr-recomp/cr-recomp --dol /path/to/DATA/sys/main.dol --out ./generated-r7cj01
+   ```
+2. Cross-compile `cr-runtime` + `cr-player` with `PS3DEV` and `PSL1GHT` set in your environment:
+   ```bash
+   cmake -S . -B build-ps3 \
+     -DCMAKE_TOOLCHAIN_FILE=cmake/ps3-psl1ght.cmake \
+     -DCMAKE_BUILD_TYPE=Release \
+     -DCR_RECOMP_GENERATED_DIR="$(pwd)/generated-r7cj01"
+   cmake --build build-ps3 -j
+   ```
+   When `sprxlinker` and `make_self` are found in `$PS3DEV/bin`, CMake automatically packages `build-ps3/tools/cr-player/EBOOT.BIN`.
+3. Place the extracted Wii `DATA/` directory on the PS3 HDD at `/dev_hdd0/game/R7CJ01/USRDIR/DATA` (saves are written to `/dev_hdd0/game/R7CJ01/USRDIR/saves`).
